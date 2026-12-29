@@ -41,9 +41,34 @@ def dependents_map(root, specs):
     return dependents
 
 
-def affected(root, specs, changed, solves_dir):
+def test_dependents(root, specs, tests_dir):
+    """resolved repo path of a test -> set of 'module/challenge' that run it."""
+    dependents = collections.defaultdict(set)
+
+    for spec in specs:
+        key = f"{spec['module']}/{spec['challenge']}"
+        leaf = pathlib.Path(spec["module"], spec["challenge"])
+
+        for kind, name in (("private", "solve"), ("public", "test")):
+            path = root / tests_dir / kind / leaf / name
+
+            if not path.exists():
+                continue
+
+            resolved = path.resolve()
+
+            if not resolved.is_relative_to(root):
+                sys.exit(f"escapes the dojo root: {path} -> {resolved}")
+
+            dependents[str(resolved.relative_to(root))].add(key)
+
+    return dependents
+
+
+def affected(root, specs, changed, tests_dir):
     keys = {f"{spec['module']}/{spec['challenge']}" for spec in specs}
     dependents = dependents_map(root, specs)
+    tests = test_dependents(root, specs, tests_dir)
     hits = set()
 
     for raw in changed:
@@ -62,12 +87,21 @@ def affected(root, specs, changed, solves_dir):
             hits |= {key for key in keys if key.startswith(f"{parts[0]}/")}
             continue
 
-        # A solve under <solves-dir>/<module>/<challenge>/... tests that challenge.
-        if path.startswith(f"{solves_dir}/"):
-            tail = path[len(solves_dir) + 1 :].split("/")
+        # A test under <tests-dir>/{private,public}/<module>/<challenge>/...
+        # exercises that one challenge and nothing else.
+        if path.startswith(f"{tests_dir}/"):
+            # Challenges share a test by symlink, so the edited file may be read
+            # by challenges whose own path never appears in the diff.
+            hits |= tests.get(path, set())
 
-            if len(tail) >= 2 and f"{tail[0]}/{tail[1]}" in keys:
-                hits.add(f"{tail[0]}/{tail[1]}")
+            tail = path[len(tests_dir) + 1 :].split("/")
+
+            if (
+                tail[0] in ("private", "public")
+                and len(tail) >= 3
+                and f"{tail[1]}/{tail[2]}" in keys
+            ):
+                hits.add(f"{tail[1]}/{tail[2]}")
 
             continue
 
@@ -92,7 +126,7 @@ def main():
         "--report", action="store_true", help="print shared-file fan-out instead"
     )
     parser.add_argument(
-        "--solves-dir", default="tests_private", help="where solve scripts live"
+        "--tests-dir", default="tests", help="where private/ and public/ tests live"
     )
     args = parser.parse_args()
 
@@ -124,7 +158,7 @@ def main():
         else pathlib.Path(args.changed).read_text()
     )
     hits, reason = affected(
-        root, specs, changed_text.splitlines(), args.solves_dir.strip("/")
+        root, specs, changed_text.splitlines(), args.tests_dir.strip("/")
     )
 
     for key in hits:

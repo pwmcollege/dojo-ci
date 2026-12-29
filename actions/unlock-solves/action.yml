@@ -6,6 +6,13 @@ inputs:
     description: Base64 of the repository's git-crypt symmetric key.
     required: true
 
+  allow-locked:
+    description: >-
+      With no key, leave the solves encrypted and carry on instead of failing.
+      For pull requests from forks, which never get the secret.
+    required: false
+    default: "false"
+
   path:
     description: Path to the dojo repository.
     required: false
@@ -24,5 +31,14 @@ runs:
       working-directory: ${{ inputs.path }}
       env:
         GIT_CRYPT_KEY: ${{ inputs.key }}
+        ALLOW_LOCKED: ${{ inputs.allow-locked }}
         DOJO_CI: ${{ github.workspace }}/${{ inputs.dojo-ci-path }}
-      run: "$DOJO_CI/bin/unlock-solves.sh"
+      run: |
+        set -euo pipefail
+
+        if [ -z "$GIT_CRYPT_KEY" ] && [ "$ALLOW_LOCKED" = "true" ]; then
+          echo "no git-crypt key here; solves stay locked and only public tests run"
+          exit 0
+        fi
+
+        "$DOJO_CI/bin/unlock-solves.sh"

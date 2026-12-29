@@ -1,33 +1,44 @@
 # dojo-ci
 
-Test-solves pwn.college dojos in CI. Each challenge boots as the production
-dojo boots it, and its solve runs as the student.
+Checks that pwn.college dojos still work in CI. Each challenge boots as the
+production dojo boots it, and its tests run as the student.
 
 ## Usage
 
 ```yaml
-# .github/workflows/test-solve.yml
-name: Test solve
+# .github/workflows/solve.yml
+name: solve
 
 on:
   pull_request:
   push:
-    branches: [main, development]
+    branches-ignore: [main]
 
 concurrency:
-  group: test-solve-${{ github.ref }}
+  group: solve-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test-solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/test-solve.yml@main
+  solve:
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
     secrets:
       git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
 
-Solves go at `tests_private/<module>/<challenge>/solve`, one executable file
-with a shebang. See [docs/consumer-setup.md](docs/consumer-setup.md) for the
-git-crypt setup.
+Tests live outside the challenge tree, in two parallel trees:
+
+```text
+tests/private/<module>/<challenge>/solve   has to print the flag
+tests/public/<module>/<challenge>/test     has to exit 0
+```
+
+Each is one executable file with a shebang, run as UID 1000 in the booted
+challenge. Private solves are git-crypt encrypted; public tests are committed in
+the clear, so a public test that prints the flag fails the run. A pull request
+from a fork never gets the key, so its solves stay locked and only the public
+tests run.
+
+See [docs/consumer-setup.md](docs/consumer-setup.md) for the git-crypt setup.
 
 ## Inputs
 
@@ -36,9 +47,9 @@ git-crypt setup.
 | `dojo-ci-ref` | `main` | ref of dojo-ci to run |
 | `runner` | `ubuntu-24.04` | runner label |
 | `mode` | `auto` | `auto` tests what the change reaches, `all` tests all |
-| `solves-dir` | `tests_private` | solve root, relative to the dojo |
-| `attempts` | `2` | attempts before a solve counts as failed |
-| `require-solve` | `false` | fail if a selected challenge has no solve |
+| `tests-dir` | `tests` | test root, relative to the dojo |
+| `attempts` | `2` | attempts before a test counts as failed |
+| `require-solve` | `false` | fail if a selected challenge has no usable solve |
 | `timeout-minutes` | `60` | job timeout |
 
 ## Secrets
@@ -51,14 +62,14 @@ git-crypt setup.
 
 ## Examples
 
-Keep solves under `.github`:
+Keep tests under `.github`:
 
 ```yaml
 jobs:
-  test-solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/test-solve.yml@main
+  solve:
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
     with:
-      solves-dir: .github/tests_private
+      tests-dir: .github/tests
     secrets:
       git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
@@ -67,8 +78,8 @@ Test every challenge and require a solve for each:
 
 ```yaml
 jobs:
-  test-solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/test-solve.yml@main
+  solve:
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
     with:
       mode: all
       require-solve: true
@@ -84,7 +95,7 @@ For a job you write yourself, the steps are available separately:
 | --- | --- |
 | `actions/setup-runtime` | Python, netfilter, optional Docker Hub login |
 | `actions/unlock-solves` | git-crypt unlock |
-| `actions/test-solve` | run the suite and upload logs |
+| `actions/solve` | run the suite and upload logs |
 
 ## Requirements
 
@@ -99,7 +110,7 @@ production gives it.
 
 ```bash
 pip install -r requirements.txt
-./bin/test-solve.sh /path/to/dojo --since origin/main
+./bin/solve.sh /path/to/dojo --since origin/main
 ```
 
-`./bin/test-solve.sh --help` is the full option list.
+`./bin/solve.sh --help` is the full option list.

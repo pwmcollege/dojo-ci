@@ -1,25 +1,31 @@
-# Setting up test solves in a dojo
+# Setting up dojo-ci in a dojo
 
-## 1. Where solves live
+## 1. Where tests live
 
 ```text
-tests_private/<module>/<challenge>/solve
+tests/private/<module>/<challenge>/solve
+tests/public/<module>/<challenge>/test
 ```
 
-`solves-dir` moves that root, so `solves-dir: .github/tests_private` keeps the
-repository root clean. Point the git-crypt filter at the same path.
+`tests-dir` moves that root, so `tests-dir: .github/tests` keeps the repository
+root clean. Point the git-crypt filter at the `private` tree under the same path.
 
 They mirror the challenge tree instead of living inside it, because the dojo
 ships *everything* under a challenge directory to the student's `/challenge`,
 dotfiles included. A solve kept beside the challenge it solves would be handed
 to the people meant to solve it.
 
-A solve is one executable file named `solve`, with a shebang. It runs as uid
-1000 from `/home/hacker`, with the file itself at `/tmp/solve`, and it passes
-by printing the flag. Challenges that share an exploit can share a solve by
+Each is one executable file with a shebang, run as uid 1000 from `/home/hacker`
+in the booted challenge. A solve passes by printing the flag; a public test
+passes by exiting 0. Challenges that share an exploit can share either file by
 symlink, the same way they share challenge files.
 
-## 2. Encrypt them
+Public tests are committed in the clear, so a public test that prints the flag
+fails the run: its output lands in a public CI log. Keep them to things that say
+the challenge still works, such as the service listening, the files having the
+modes `.init` gave them, or the firewall rules being installed.
+
+## 2. Encrypt the private tree
 
 ```bash
 git-crypt init
@@ -31,8 +37,12 @@ new rule onto the existing line. In the worst case that attaches
 `filter=git-crypt` to a `*` pattern and encrypts the whole repository.
 
 ```bash
-printf '\n**/tests_private/** filter=git-crypt diff=git-crypt\n' >> .gitattributes
+printf '\ntests/private/** filter=git-crypt diff=git-crypt -text\n' >> .gitattributes
 ```
+
+`-text` matters if any earlier rule sets `text` or `eol`, as `* text eol=lf`
+does. Git applies the clean filter first and then normalizes line endings, so a
+`text` attribute on an encrypted path rewrites CR bytes inside the ciphertext.
 
 If `.gitignore` ignores dot-directories, which a rule like `.*/` is enough to
 do, git-crypt cannot commit its own key material. Allow it back:
@@ -64,20 +74,28 @@ flag signing secret.
 gh secret set GIT_CRYPT_KEY --repo <owner>/<dojo>
 ```
 
+Add yourself with `git-crypt add-gpg-user <fingerprint>` so you can unlock a
+fresh clone without handling the symmetric key.
+
 ## 4. Add the workflow
 
 ```yaml
-name: Test solve
+name: solve
 
-on: pull_request: push: branches: [main, development]
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
 
-concurrency: group: test-solve-${{ github.ref }} cancel-in-progress: true
+concurrency:
+  group: solve-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test-solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/test-solve.yml@main
+  solve:
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
     with:
-      solves-dir: tests_private
+      tests-dir: .github/tests
     secrets:
       git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
@@ -89,17 +107,26 @@ all` to test every challenge regardless.
 
 ## 5. Make deployment depend on it
 
-A branch ruleset cannot carry this on its own, since repository admins bypass
-rulesets unconditionally. Make the deployment workflow depend on it instead, so
-the update only runs once the solves have passed on the same commit.
+If `main` only ever receives pull requests, the pull request check is the real
+check and the merge commit needs no second run. Require it:
+
+```bash
+gh api -X PUT repos/<owner>/<dojo>/rulesets ...
+```
+
+A ruleset takes an explicit bypass list, so leaving that list empty holds for
+admins too. Classic branch protection is the one with an "include
+administrators" toggle that is off by default.
+
+Then let the deployment workflow trigger on the push to `main` directly, since
+nothing reaches `main` without having passed.
 
 ## Forks
 
-A fork's pull request has no access to repository secrets, so the solves stay
-encrypted and nothing can run. Either restrict it to same-repository pull
-requests, or run it on `pull_request_target` only after a maintainer has
-reviewed the diff. Never run an untrusted fork's solve scripts with the key
-available.
+A fork's pull request gets no repository secrets. The workflow detects that and
+leaves the solves encrypted instead of failing, so the public tests still run
+and the solves report as locked. Never run an untrusted fork's solve scripts
+with the key available.
 
 ## Notes
 

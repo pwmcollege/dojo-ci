@@ -1,5 +1,5 @@
-name: Test-solve a dojo
-description: Boot every affected challenge as production does and run its solve.
+name: Solve a dojo
+description: Boot every affected challenge as production does and run its tests.
 
 inputs:
   dojo-path:
@@ -23,24 +23,24 @@ inputs:
     default: ""
 
   attempts:
-    description: Attempts before a solve is called a failure.
+    description: Attempts before a test is called a failure.
     required: false
     default: "2"
 
-  solves-dir:
-    description: Where solves live, relative to the dojo.
+  tests-dir:
+    description: Where private/ and public/ tests live, relative to the dojo.
     required: false
-    default: tests_private
+    default: tests
 
   require-solve:
-    description: Fail if a selected challenge has no solve script.
+    description: Fail if a selected challenge has no usable solve.
     required: false
     default: "false"
 
 runs:
   using: composite
   steps:
-    - name: Run the test solve
+    - name: Run the tests
       shell: bash
       run: |
         set -euo pipefail
@@ -54,9 +54,9 @@ runs:
 
         [ "${{ inputs.require-solve }}" = "true" ] && args+=(--require-solve)
 
-        "${{ inputs.dojo-ci-path }}/bin/test-solve.sh" "${{ inputs.dojo-path }}" \
+        "${{ inputs.dojo-ci-path }}/bin/solve.sh" "${{ inputs.dojo-path }}" \
           --attempts "${{ inputs.attempts }}" \
-          --solves-dir "${{ inputs.solves-dir }}" \
+          --tests-dir "${{ inputs.tests-dir }}" \
           --results "${{ runner.temp }}/dojo-ci-results" \
           "${args[@]}"
 

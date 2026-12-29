@@ -36,8 +36,6 @@ runs:
     - name: Load legacy netfilter
       shell: bash
       run: |
-        # Dojo .init scripts use iptables-legacy. Docker's backend is nf_tables,
-        # so ip_tables is not loaded on a fresh runner.
         sudo modprobe ip_tables iptable_filter
         grep -q '^ip_tables ' /proc/modules
 
@@ -48,6 +46,5 @@ runs:
         DOCKERHUB_USERNAME: ${{ inputs.dockerhub-username }}
         DOCKERHUB_TOKEN: ${{ inputs.dockerhub-token }}
       run: |
-        # Anonymous pulls are rate limited per egress IP, which runners share.
         printf '%s' "$DOCKERHUB_TOKEN" |
           docker login -u "$DOCKERHUB_USERNAME" --password-stdin

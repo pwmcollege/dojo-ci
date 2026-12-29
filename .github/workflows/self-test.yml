@@ -31,7 +31,7 @@ jobs:
         run: docker build -t dojo-ci/fixture:latest test/fixture-image
 
       - name: Fixture dojo
-        run: ./bin/test-solve.sh test/fixture-dojo --attempts 1 --require-solve
+        run: ./bin/solve.sh test/fixture-dojo --attempts 1 --require-solve
 
       - name: Negative controls
         run: ./test/negative-controls.sh

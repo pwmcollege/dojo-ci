@@ -1,40 +1,66 @@
 #!/usr/bin/env bash
-# Boot one challenge the way dojo-init does, then run its solve as the student.
-# Passes only if the solve's output contains the exact flag made for this run.
+# Boot one challenge the way the production dojo does, then run its tests as the
+# student. The public test has to exit 0; the solve has to print the flag.
 #
-#   boot-and-solve.sh <dojo-dir> <module> <challenge> <image> <privileged> <solve>
+#   boot-and-run.sh <dojo-dir> <module> <challenge> <image> <privileged> <solve> <public>
+#
+# Pass - for a solve or public test the challenge does not have.
 #
 # INIT_LOG captures the boot output; it defaults to stderr.
 
 set -euo pipefail
 
-dojo_dir=$1 module=$2 challenge=$3 image=$4 privileged=$5 solve=$6
+dojo_dir=$1
+module=$2
+challenge=$3
+image=$4
+privileged=$5
+solve=$6
+public=$7
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+python=${PYTHON:-python3}
+container="dojo-ci-$module-$challenge-$$"
 
 # 30 seconds for .init is production's own limit.
 init_timeout=30
 solve_timeout=60
 
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-python=${PYTHON:-python3}
-container="dojoci-$module-$challenge-$$"
-
-[ -d "$dojo_dir/$module/$challenge" ] || {
-  echo "MISSING  $module/$challenge  (no challenge directory)" >&2
-  exit 1
+# docker cp would copy a symlink as a symlink, leaving a dangling path inside.
+deref() {
+  if [ -L "$1" ]; then
+    "$python" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
 }
 
-# docker cp would copy a symlink as a symlink, leaving a dangling path inside.
-if [ -L "$solve" ]; then
-  solve=$("$python" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$solve")
+check_script() {
+  local kind=$1 path=$2
+
+  [ -f "$path" ] || {
+    echo "NO$kind  $module/$challenge  (nothing at $path)" >&2
+    return 1
+  }
+
+  [ "$(head -c2 "$path")" = '#!' ] || {
+    echo "NO$kind  $module/$challenge  ($kind has no shebang: $path)" >&2
+    return 1
+  }
+}
+
+if [ "$solve" != - ]; then
+  solve=$(deref "$solve")
+  check_script SOLVE "$solve"
 fi
 
-[ -f "$solve" ] || {
-  echo "NOSOLVE  $module/$challenge  (no solve at $solve)" >&2
-  exit 1
-}
+if [ "$public" != - ]; then
+  public=$(deref "$public")
+  check_script TEST "$public"
+fi
 
-[ "$(head -c2 "$solve")" = '#!' ] || {
-  echo "NOSOLVE  $module/$challenge  (solve has no shebang: $solve)" >&2
+[ "$solve" != - ] || [ "$public" != - ] || {
+  echo "NOTHING  $module/$challenge  (no solve and no public test)" >&2
   exit 1
 }
 
@@ -105,25 +131,76 @@ leaks=$(docker exec "$container" sh -c 'tr "\0" "\n" </proc/1/environ | grep -ci
 
 [ "$leaks" = 0 ] || {
   echo "LEAK     $module/$challenge  (flag reached PID 1's environment)" >&2
-  exit 1
+  exit 3
 }
 
-# Outside /challenge, so the tar step can never ship it to students.
-docker cp "$solve" "$container:/tmp/solve"
+# Outside /challenge, so the tar step can never ship either one to students.
+install_script() {
+  local src=$1 dest=$2
 
-docker exec "$container" test -s /tmp/solve || {
-  echo "BOOTFAIL $module/$challenge  (solve did not land in the container)" >&2
-  exit 1
+  docker cp "$src" "$container:$dest"
+
+  docker exec "$container" test -s "$dest" || {
+    echo "BOOTFAIL $module/$challenge  (${dest##*/} did not land in the container)" >&2
+    return 1
+  }
+
+  docker exec "$container" chmod 0555 "$dest"
 }
 
-docker exec "$container" chmod 0555 /tmp/solve
+run_as_student() {
+  docker exec -u 1000 -w /home/hacker "$container" timeout "$solve_timeout" "$1" 2>&1
+}
+
+# Output wrapped or chunked across lines still carries the flag, so compare with
+# the whitespace taken out as well.
+leaked() {
+  [[ $1 == *"$flag"* ]] && return 0
+  local squashed=${1//[[:space:]]/}
+  [[ $squashed == *"$flag"* ]]
+}
+
+if [ "$public" != - ]; then
+  install_script "$public" /tmp/test
+
+  set +e
+  out=$(run_as_student /tmp/test)
+  rc=$?
+  set -e
+
+  # Before anything prints $out. The public tests are committed in the clear and
+  # this output lands in a public CI log, so one that reaches the flag is
+  # handing out the answer whether it exited 0 or not. Exit 3: not a flake, so
+  # the caller must not retry it.
+  if leaked "$out"; then
+    echo "LEAK     $module/$challenge  (public test reached the flag)" >&2
+    exit 3
+  fi
+
+  if [ "$rc" -ne 0 ]; then
+    {
+      echo "FAILED   $module/$challenge  (public test exit $rc)"
+      echo "public test output, last 40 lines:"
+      printf '%s\n' "$out" | tail -40
+    } >&2
+
+    exit 1
+  fi
+fi
+
+if [ "$solve" = - ]; then
+  echo "CHECKED  $module/$challenge"
+  exit 0
+fi
+
+install_script "$solve" /tmp/solve
 
 set +e
-output=$(docker exec -u 1000 -w /home/hacker "$container" timeout "$solve_timeout" /tmp/solve 2>&1)
+out=$(run_as_student /tmp/solve)
 rc=$?
 set -e
 
-if [[ $output == *"$flag"* ]]; then
+if [[ $out == *"$flag"* ]]; then
   echo "SOLVED   $module/$challenge"
   exit 0
 fi
@@ -131,7 +208,7 @@ fi
 {
   echo "FAILED   $module/$challenge  (solve exit $rc)"
   echo "solve output, last 40 lines:"
-  printf '%s\n' "$output" | tail -40
+  printf '%s\n' "$out" | tail -40
 } >&2
 
 exit 1
