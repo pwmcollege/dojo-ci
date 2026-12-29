@@ -50,6 +50,7 @@ See [docs/consumer-setup.md](docs/consumer-setup.md) for the git-crypt setup.
 | `tests-dir` | `tests` | test root, relative to the dojo |
 | `attempts` | `2` | attempts before a test counts as failed |
 | `require-solve` | `false` | fail if a selected challenge has no usable solve |
+| `test-timeout` | `60` | seconds one test may run; browsers need more |
 | `timeout-minutes` | `60` | job timeout |
 
 ## Secrets

@@ -6,7 +6,9 @@
 #
 # Pass - for a solve or public test the challenge does not have.
 #
-# INIT_LOG captures the boot output; it defaults to stderr.
+# INIT_LOG captures the boot output; it defaults to stderr. TEST_TIMEOUT is the
+# seconds a solve or public test may take; tests that drive a browser on an
+# emulated host need more than the default.
 
 set -euo pipefail
 
@@ -24,7 +26,7 @@ container="dojo-ci-$module-$challenge-$$"
 
 # 30 seconds for .init is production's own limit.
 init_timeout=30
-solve_timeout=60
+solve_timeout=${TEST_TIMEOUT:-60}
 
 # docker cp would copy a symlink as a symlink, leaving a dangling path inside.
 deref() {

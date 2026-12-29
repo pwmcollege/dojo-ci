@@ -37,6 +37,11 @@ inputs:
     required: false
     default: "false"
 
+  test-timeout:
+    description: Seconds one test may run. Tests that drive a browser need more.
+    required: false
+    default: "60"
+
 runs:
   using: composite
   steps:
@@ -57,6 +62,7 @@ runs:
         "${{ inputs.dojo-ci-path }}/bin/solve.sh" "${{ inputs.dojo-path }}" \
           --attempts "${{ inputs.attempts }}" \
           --tests-dir "${{ inputs.tests-dir }}" \
+          --timeout "${{ inputs.test-timeout }}" \
           --results "${{ runner.temp }}/dojo-ci-results" \
           "${args[@]}"
 

@@ -39,6 +39,12 @@ on:
         required: false
         default: "false"
 
+      test-timeout:
+        description: Seconds one test may run. Tests that drive a browser need more.
+        type: string
+        required: false
+        default: "60"
+
       timeout-minutes:
         type: number
         required: false
@@ -104,3 +110,4 @@ jobs:
           tests-dir: ${{ inputs.tests-dir }}
           attempts: ${{ inputs.attempts }}
           require-solve: ${{ inputs.require-solve }}
+          test-timeout: ${{ inputs.test-timeout }}

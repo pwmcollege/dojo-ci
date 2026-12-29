@@ -63,13 +63,15 @@ probe "netns" ip 'ip netns add probe && ip netns del probe'
 # The dojo's .init files use iptables-legacy, not nft.
 probe "iptables-legacy" iptables-legacy 'iptables-legacy -S >/dev/null'
 
-# Needed by sandbox-escape challenges.
-probe "pivot_root" unshare 'unshare -m --propagation private sh -c "
-  mkdir -p /tmp/pr/old &&
-  mount --bind /tmp/pr /tmp/pr &&
-  cd /tmp/pr &&
-  pivot_root . old
-"'
+# Needed by sandbox-escape challenges. They reach the syscall through ctypes, so
+# the image needs no pivot_root binary and neither does this.
+if out=$(docker exec -i "$container" unshare -m python3 -I - \
+           < "$(dirname "${BASH_SOURCE[0]}")/pivot-root-probe.py" 2>&1); then
+  note "pivot_root" "ok"
+else
+  note "pivot_root" "FAILED: ${out:-no output}"
+  status=1
+fi
 
 if [ "$status" -ne 0 ]; then
   echo

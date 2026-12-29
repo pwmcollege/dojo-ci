@@ -9,6 +9,8 @@
 #   --attempts <n>       retries for a failing test, fresh container each time (default 2)
 #   --require-solve      fail if a selected challenge has no usable solve
 #   --tests-dir <dir>    where tests live, relative to the dojo (default tests)
+#   --timeout <seconds>  how long one test may run (default 60); tests that drive
+#                        a browser need more
 #   --results <dir>      where to write per-challenge logs (default <dojo>/../dojo-ci-results)
 #
 # Tests sit outside the challenge tree, in two parallel trees:
@@ -40,6 +42,7 @@ dojo_dir=$(cd "$dojo_dir" && pwd)
 
 since=""
 attempts=2
+timeout=60
 require_solve=0
 tests_dir=tests
 results=""
@@ -53,6 +56,7 @@ while [ $# -gt 0 ]; do
     --attempts) attempts=$2; shift 2 ;;
     --require-solve) require_solve=1; shift ;;
     --tests-dir) tests_dir=$2; shift 2 ;;
+    --timeout) timeout=$2; shift 2 ;;
     --results) results=$2; shift 2 ;;
     *) echo "unknown option: $1" >&2; usage 2 ;;
   esac
@@ -266,16 +270,18 @@ chmod +x "$runner"
 mkdir -p "$results/logs" "$results/status"
 
 export RESULTS=$results HERE=$here DOJO_DIR=$dojo_dir ATTEMPTS=$attempts
+export TEST_TIMEOUT=$timeout
 
 start=$SECONDS
 tr '\n' '\0' < "$plan" | xargs -0 -n1 -P "$jobs" "$runner"
 dispatch=$?
 elapsed=$(( SECONDS - start ))
 
-# xargs returns 123 when a challenge failed, which is an ordinary result. Any
-# other non-zero means xargs itself gave up, so the queue is incomplete.
+# A challenge that failed is an ordinary result: GNU xargs reports it as 123,
+# BSD xargs as 1. Anything else means xargs itself gave up. Either way the
+# verdict count below is what decides, so this is only a hint for the log.
 case $dispatch in
-  0|123) ;;
+  0|1|123) ;;
   *) echo "the runner did not finish the queue (xargs exit $dispatch)" >&2 ;;
 esac
 
