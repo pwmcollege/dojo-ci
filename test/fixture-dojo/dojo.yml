@@ -1,0 +1,7 @@
+id: fixture
+name: Fixture Dojo
+image: dojo-ci/fixture:latest
+
+modules:
+  - id: basics
+  - id: isolated

@@ -1,0 +1,28 @@
+name: Unlock solves
+description: Decrypt a dojo's git-crypt'd solve scripts.
+
+inputs:
+  key:
+    description: Base64 of the repository's git-crypt symmetric key.
+    required: true
+
+  path:
+    description: Path to the dojo repository.
+    required: false
+    default: .
+
+  dojo-ci-path:
+    description: Path to the checked-out dojo-ci repository.
+    required: false
+    default: .dojo-ci
+
+runs:
+  using: composite
+  steps:
+    - name: Unlock
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        GIT_CRYPT_KEY: ${{ inputs.key }}
+        DOJO_CI: ${{ github.workspace }}/${{ inputs.dojo-ci-path }}
+      run: "$DOJO_CI/bin/unlock-solves.sh"

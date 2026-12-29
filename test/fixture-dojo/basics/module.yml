@@ -1,0 +1,5 @@
+name: Basics
+challenges:
+  - id: plain-server
+  - id: shared-server
+  - id: student-starts-it

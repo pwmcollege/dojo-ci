@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Hand the flag to anyone who connects. Runs as root, started by .init."""
+
+import pathlib
+import socket
+
+listener = socket.create_server(("127.0.0.1", 1337), reuse_port=True)
+flag = pathlib.Path("/flag").read_text().strip()
+
+while True:
+    connection, _ = listener.accept()
+    with connection:
+        connection.sendall(flag.encode() + b"\n")

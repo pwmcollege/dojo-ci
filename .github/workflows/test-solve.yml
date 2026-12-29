@@ -1,0 +1,114 @@
+name: Test solve
+
+# Reusable workflow. A dojo repository calls it with:
+#
+#     jobs:
+#       test-solve:
+#         uses: pwmcollege/dojo-ci/.github/workflows/test-solve.yml@main
+#         secrets:
+#           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+#
+# Pin @main to a tag once you cut one, and pin dojo-ci-ref to the same tag.
+
+on:
+  workflow_call:
+    inputs:
+      dojo-ci-ref:
+        description: Ref of dojo-ci to run. Pin this to the tag you called this workflow at.
+        type: string
+        required: false
+        default: main
+
+      runner:
+        description: Runner label. ubuntu-latest moves under you, so this is pinned.
+        type: string
+        required: false
+        default: ubuntu-24.04
+
+      mode:
+        description: auto (only what the change affects) or all (every challenge).
+        type: string
+        required: false
+        default: auto
+
+      solves-dir:
+        description: Where solves live, relative to the dojo.
+        type: string
+        required: false
+        default: tests_private
+
+      attempts:
+        description: Attempts before a solve is called a failure.
+        type: string
+        required: false
+        default: "2"
+
+      require-solve:
+        description: Fail if a selected challenge has no solve script.
+        type: string
+        required: false
+        default: "false"
+
+      timeout-minutes:
+        type: number
+        required: false
+        default: 60
+
+    secrets:
+      git-crypt-key:
+        description: Base64 of the dojo's git-crypt symmetric key.
+        required: false
+
+      dockerhub-username:
+        required: false
+
+      dockerhub-token:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  test-solve:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Check out the dojo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out dojo-ci
+        uses: actions/checkout@v4
+        with:
+          repository: pwmcollege/dojo-ci
+          ref: ${{ inputs.dojo-ci-ref }}
+          path: .dojo-ci
+          persist-credentials: false
+
+      - name: Unlock solves
+        uses: pwmcollege/dojo-ci/actions/unlock-solves@main
+        with:
+          key: ${{ secrets.git-crypt-key }}
+
+      - uses: pwmcollege/dojo-ci/actions/setup-runtime@main
+        with:
+          dockerhub-username: ${{ secrets.dockerhub-username }}
+          dockerhub-token: ${{ secrets.dockerhub-token }}
+
+      - name: Work out what changed
+        id: scope
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: .dojo-ci/bin/since-ref.sh
+
+      - uses: pwmcollege/dojo-ci/actions/test-solve@main
+        with:
+          since: ${{ steps.scope.outputs.since }}
+          solves-dir: ${{ inputs.solves-dir }}
+          attempts: ${{ inputs.attempts }}
+          require-solve: ${{ inputs.require-solve }}

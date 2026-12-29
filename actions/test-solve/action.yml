@@ -1,0 +1,70 @@
+name: Test-solve a dojo
+description: Boot every affected challenge as production does and run its solve.
+
+inputs:
+  dojo-path:
+    description: Path to the dojo repository.
+    required: false
+    default: .
+
+  dojo-ci-path:
+    description: Path to the checked-out dojo-ci repository.
+    required: false
+    default: .dojo-ci
+
+  since:
+    description: Git ref; test only the challenges a change since this ref affects.
+    required: false
+    default: ""
+
+  only:
+    description: Space-separated module/challenge list to test instead of selecting.
+    required: false
+    default: ""
+
+  attempts:
+    description: Attempts before a solve is called a failure.
+    required: false
+    default: "2"
+
+  solves-dir:
+    description: Where solves live, relative to the dojo.
+    required: false
+    default: tests_private
+
+  require-solve:
+    description: Fail if a selected challenge has no solve script.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Run the test solve
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        args=()
+        [ -n "${{ inputs.since }}" ] && args+=(--since "${{ inputs.since }}")
+
+        for target in ${{ inputs.only }}; do
+          args+=(--only "$target")
+        done
+
+        [ "${{ inputs.require-solve }}" = "true" ] && args+=(--require-solve)
+
+        "${{ inputs.dojo-ci-path }}/bin/test-solve.sh" "${{ inputs.dojo-path }}" \
+          --attempts "${{ inputs.attempts }}" \
+          --solves-dir "${{ inputs.solves-dir }}" \
+          --results "${{ runner.temp }}/dojo-ci-results" \
+          "${args[@]}"
+
+    - name: Upload logs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dojo-ci-logs
+        path: ${{ runner.temp }}/dojo-ci-results
+        if-no-files-found: ignore
+        retention-days: 7

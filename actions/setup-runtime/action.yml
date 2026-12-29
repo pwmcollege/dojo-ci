@@ -1,0 +1,53 @@
+name: Set up dojo runtime
+description: Prepare a runner to boot dojo challenges.
+
+inputs:
+  dojo-ci-path:
+    description: Path to the checked-out dojo-ci repository.
+    required: false
+    default: .dojo-ci
+
+  python-version:
+    description: Python to install for the harness helpers.
+    required: false
+    default: "3.14"
+
+  dockerhub-username:
+    description: Docker Hub user, to lift the anonymous pull limit.
+    required: false
+    default: ""
+
+  dockerhub-token:
+    description: Docker Hub token.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install harness dependencies
+      shell: bash
+      run: python -m pip install --quiet -r "${{ inputs.dojo-ci-path }}/requirements.txt"
+
+    - name: Load legacy netfilter
+      shell: bash
+      run: |
+        # Dojo .init scripts use iptables-legacy. Docker's backend is nf_tables,
+        # so ip_tables is not loaded on a fresh runner.
+        sudo modprobe ip_tables iptable_filter
+        grep -q '^ip_tables ' /proc/modules
+
+    - name: Sign in to Docker Hub
+      if: inputs.dockerhub-username != ''
+      shell: bash
+      env:
+        DOCKERHUB_USERNAME: ${{ inputs.dockerhub-username }}
+        DOCKERHUB_TOKEN: ${{ inputs.dockerhub-token }}
+      run: |
+        # Anonymous pulls are rate limited per egress IP, which runners share.
+        printf '%s' "$DOCKERHUB_TOKEN" |
+          docker login -u "$DOCKERHUB_USERNAME" --password-stdin
