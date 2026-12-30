@@ -114,6 +114,10 @@ check and the merge commit needs no second run. Require it:
 gh api -X PUT repos/<owner>/<dojo>/rulesets ...
 ```
 
+The check is named for the two job ids, not the workflow. This workflow's job
+is `challenges`, so a caller whose own job is `solve` reports the check as
+`solve / challenges`.
+
 A ruleset takes an explicit bypass list, so leaving that list empty holds for
 admins too. Classic branch protection is the one with an "include
 administrators" toggle that is off by default.
