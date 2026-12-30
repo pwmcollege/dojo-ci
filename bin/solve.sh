@@ -309,14 +309,14 @@ fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    echo "### solve"
+    echo "### Solve Summary"
     echo
-    echo "| result | count |"
+    echo "| Result | Count |"
     echo "| --- | --- |"
-    echo "| solved | $solved |"
-    echo "| checked (public test only) | $checked |"
-    echo "| failed | $failed |"
-    echo "| untested (no test at all) | $nuntested |"
+    echo "| Solved | $solved |"
+    echo "| Checked (public test only) | $checked |"
+    echo "| Failed | $failed |"
+    echo "| Untested (no test at all) | $nuntested |"
     echo
     echo "\`$runnable\` of \`$total\` challenges tested in ${elapsed}s."
 
