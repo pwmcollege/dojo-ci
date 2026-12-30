@@ -20,10 +20,17 @@ concurrency:
 
 jobs:
   solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
+
+    with:
+      dojo-ci-ref: v1
+
     secrets:
       git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
+
+Pin both: the `@v1` picks the workflow, `dojo-ci-ref` picks the scripts it
+runs. The check is `solve / challenges`, after the two job ids.
 
 Tests live outside the challenge tree, in two parallel trees:
 
@@ -68,7 +75,7 @@ Keep tests under `.github`:
 ```yaml
 jobs:
   solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
     with:
       tests-dir: .github/tests
     secrets:
@@ -80,7 +87,7 @@ Test every challenge and require a solve for each:
 ```yaml
 jobs:
   solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
     with:
       mode: all
       require-solve: true

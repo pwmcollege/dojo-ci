@@ -93,7 +93,7 @@ concurrency:
 
 jobs:
   solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@main
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
     with:
       tests-dir: .github/tests
     secrets:
