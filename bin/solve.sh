@@ -170,13 +170,13 @@ nnosolve=$(count_lines "$nosolve")
 nbadpublic=$(count_lines "$badpublic")
 
 if [ "$nbadpublic" -gt 0 ]; then
-  echo "$nbadpublic public test(s) are git-crypt encrypted; public/ must stay in the clear:" >&2
+  echo "$nbadpublic public test(s) locked by git-crypt; public/ must stay in the clear:" >&2
   sed 's/^/  /' "$badpublic" >&2
   exit 1
 fi
 
 if [ "$nlocked" -gt 0 ]; then
-  echo "$nlocked solve(s) still git-crypt encrypted:"
+  echo "$nlocked solve(s) still locked by git-crypt:"
   sed 's/^/  /' "$locked"
 fi
 
@@ -330,7 +330,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 
     if [ "$nlocked" -gt 0 ]; then
       echo
-      echo "<details><summary>$nlocked solve(s) locked by git-crypt</summary>"
+      echo "<details><summary>Locked: $nlocked solve(s) encrypted by git-crypt</summary>"
       echo
 
       # shellcheck disable=SC2016  # the backticks are Markdown, not a subshell
@@ -342,7 +342,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 
     if [ "$nuntested" -gt 0 ]; then
       echo
-      echo "<details><summary>$nuntested selected challenge(s) have no test</summary>"
+      echo "<details><summary>Untested: $nuntested selected challenge(s) with no test</summary>"
       echo
 
       # shellcheck disable=SC2016  # the backticks are Markdown, not a subshell
