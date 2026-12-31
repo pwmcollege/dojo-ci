@@ -47,28 +47,39 @@ runs:
   steps:
     - name: Run the tests
       shell: bash
+      env:
+        DOJO_CI_PATH: ${{ inputs.dojo-ci-path }}
+        DOJO_PATH: ${{ inputs.dojo-path }}
+        SINCE: ${{ inputs.since }}
+        ONLY: ${{ inputs.only }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        TESTS_DIR: ${{ inputs.tests-dir }}
+        REQUIRE_SOLVE: ${{ inputs.require-solve }}
+        TEST_TIMEOUT: ${{ inputs.test-timeout }}
+        RESULTS: ${{ runner.temp }}/dojo-ci-results
       run: |
         set -euo pipefail
 
         args=()
-        [ -n "${{ inputs.since }}" ] && args+=(--since "${{ inputs.since }}")
+        [ -n "$SINCE" ] && args+=(--since "$SINCE")
 
-        for target in ${{ inputs.only }}; do
+        # ONLY is a space-separated list, so the split is on purpose.
+        for target in $ONLY; do
           args+=(--only "$target")
         done
 
-        [ "${{ inputs.require-solve }}" = "true" ] && args+=(--require-solve)
+        [ "$REQUIRE_SOLVE" = "true" ] && args+=(--require-solve)
 
-        "${{ inputs.dojo-ci-path }}/bin/solve.sh" "${{ inputs.dojo-path }}" \
-          --attempts "${{ inputs.attempts }}" \
-          --tests-dir "${{ inputs.tests-dir }}" \
-          --timeout "${{ inputs.test-timeout }}" \
-          --results "${{ runner.temp }}/dojo-ci-results" \
+        "$DOJO_CI_PATH/bin/solve.sh" "$DOJO_PATH" \
+          --attempts "$ATTEMPTS" \
+          --tests-dir "$TESTS_DIR" \
+          --timeout "$TEST_TIMEOUT" \
+          --results "$RESULTS" \
           "${args[@]}"
 
     - name: Upload logs
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: dojo-ci-logs
         path: ${{ runner.temp }}/dojo-ci-results
