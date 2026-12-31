@@ -228,6 +228,9 @@ set -uo pipefail
 IFS=$'\t' read -r module challenge image privileged solve public <<<"$1"
 
 log="$RESULTS/logs/$module~$challenge.log"
+started=$SECONDS
+
+record_time() { echo $(( SECONDS - started )) > "$RESULTS/time/$module~$challenge"; }
 
 for attempt in $(seq 1 "$ATTEMPTS"); do
   INIT_LOG="$RESULTS/logs/$module~$challenge.init.log" \
@@ -251,23 +254,26 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
       echo "BUG      $module/$challenge  (exit 0 with no verdict line)" >&2
       cat "$log" >&2
       echo failed > "$RESULTS/status/$module~$challenge"
+      record_time
       exit 1
     fi
 
     echo "${verdict%% *}" | tr '[:upper:]' '[:lower:]' > "$RESULTS/status/$module~$challenge"
+    record_time
     printf '%s\n' "$verdict"
     exit 0
   fi
 done
 
 echo "failed" > "$RESULTS/status/$module~$challenge"
+record_time
 cat "$log" >&2
 
 exit 1
 INNER
 
 chmod +x "$runner"
-mkdir -p "$results/logs" "$results/status"
+mkdir -p "$results/logs" "$results/status" "$results/time"
 
 export RESULTS=$results HERE=$here DOJO_DIR=$dojo_dir ATTEMPTS=$attempts
 export TEST_TIMEOUT=$timeout
@@ -308,21 +314,60 @@ fi
 [ "$failed" -gt 0 ] && grep -rlx failed "$results/status" | sed 's|.*/||; s|~|/|; s|^|  FAILED  |'
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  fmt_time() {
+    if [ "$1" -lt 0 ]; then echo "n/a"; return; fi
+    if [ "$1" -ge 60 ]; then printf '%dm %02ds' $(( $1 / 60 )) $(( $1 % 60 )); else printf '%ds' "$1"; fi
+  }
+
+  # One row per challenge: module, challenge, verdict, seconds. A challenge with
+  # no test of any kind never runs, so it has no status or time; list it too.
+  data="$results/summary.tsv"
+  : > "$data"
+
+  for f in "$results"/status/*; do
+    [ -e "$f" ] || continue
+    name=${f##*/}
+    printf '%s\t%s\t%s\t%s\n' \
+      "${name%%~*}" "${name#*~}" "$(cat "$f")" "$(cat "$results/time/$name" 2>/dev/null || echo -1)" >> "$data"
+  done
+
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    printf '%s\t%s\tuntested\t-1\n' "${entry%%/*}" "${entry#*/}" >> "$data"
+  done < "$untested"
+
   {
-    echo "### Solve Summary"
+    echo "## Solve summary"
     echo
-    echo "| Result | Count |"
-    echo "| --- | --- |"
-    echo "| Solved | $solved |"
-    echo "| Checked (public test only) | $checked |"
-    echo "| Failed | $failed |"
-    echo "| Untested (no test at all) | $nuntested |"
+    echo "✅ $solved solved &nbsp; 🟡 $checked checked &nbsp; ❌ $failed failed &nbsp; ⚪ $nuntested untested"
     echo
-    echo "\`$runnable\` of \`$total\` challenges tested in ${elapsed}s."
+    echo "$runnable of $total challenges tested in $(fmt_time "$elapsed")."
+    echo
+    echo "### Solve time by module"
+    echo
+    echo "| Module | Passed | Solve time |"
+    echo "| --- | --- | --- |"
+    awk -F'\t' '
+      function fmt(s){ if(s<0) return "n/a"; if(s>=60) return int(s/60)"m "sprintf("%02d",s%60)"s"; return s"s" }
+      { if(!($1 in seen)){ seen[$1]=1; order[++n]=$1 }
+        total[$1]++; if($4>0) secs[$1]+=$4; if($3=="solved"||$3=="checked") pass[$1]++ }
+      END{ for(i=1;i<=n;i++){ m=order[i]; printf "| `%s` | %d / %d | %s |\n", m, pass[m], total[m], fmt(secs[m]) } }' "$data"
+    echo
+    echo "<details><summary>All challenges</summary>"
+    echo
+    echo "| Challenge | Result | Time |"
+    echo "| --- | --- | --- |"
+    sort -t "$(printf '\t')" -k4,4 -rn "$data" | awk -F'\t' '
+      function fmt(s){ if(s<0) return "n/a"; if(s>=60) return int(s/60)"m "sprintf("%02d",s%60)"s"; return s"s" }
+      BEGIN{ label["solved"]="✅ Solved"; label["checked"]="🟡 Checked"; label["failed"]="❌ Failed"; label["untested"]="⚪ No test" }
+      { printf "| `%s/%s` | %s | %s |\n", $1, $2, label[$3], fmt($4) }'
+    echo
+    echo "</details>"
 
     if [ "$failed" -gt 0 ]; then
       echo
-      echo "**Failed:**"
+      echo "**Failed**"
+      echo
 
       # shellcheck disable=SC2016  # the backticks are Markdown, not a subshell
       grep -rlx failed "$results/status" | sed 's|.*/||; s|~|/|; s|^|- `|; s|$|`|'
@@ -335,18 +380,6 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 
       # shellcheck disable=SC2016  # the backticks are Markdown, not a subshell
       sed 's|^|- `|; s|$|`|' "$locked"
-
-      echo
-      echo "</details>"
-    fi
-
-    if [ "$nuntested" -gt 0 ]; then
-      echo
-      echo "<details><summary>Untested: $nuntested selected challenge(s) with no test</summary>"
-      echo
-
-      # shellcheck disable=SC2016  # the backticks are Markdown, not a subshell
-      sed 's|^|- `|; s|$|`|' "$untested"
 
       echo
       echo "</details>"
