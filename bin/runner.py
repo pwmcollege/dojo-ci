@@ -10,7 +10,7 @@ from time import monotonic
 from dispatch import ScriptQueue
 from images import ensure_image
 from plan import Task, Test
-from report import Attempt, Result
+from report import FAILURE_REASONS, Attempt, Result
 from workers import QueueBudget, WorkerLimit
 
 BIN = Path(__file__).resolve().parent
@@ -177,15 +177,32 @@ class Runner:
         progress.retry = code not in (0, NO_RETRY) and attempt < (
             test.attempts or self.attempts
         )
-        if progress.retry:
-            print(f"RETRY    {task.key}/{test.identifier}  (attempt {attempt + 1})")
+
+        if verdict != "failed":
             return detail
 
-        if verdict == "failed":
-            print(f"FAILED   {task.key}/{test.identifier}", file=sys.stderr)
-            print(log.read_text(errors="replace"), end="", file=sys.stderr)
+        label = f"{task.key}/{test.identifier}"
+        startup_failed = reason in ("init", "init-timeout")
+
+        if startup_failed or not progress.retry:
+            self.print_failure(label, attempt, code, reason, log, init_log)
+
+        if progress.retry:
+            print(f"RETRY    {label}  (attempt {attempt + 1})")
 
         return detail
+
+    @staticmethod
+    def print_failure(label, attempt, code, reason, log, init_log):
+        message = f"FAILED   {label}"
+        if reason in ("init", "init-timeout"):
+            stage = FAILURE_REASONS[reason]
+            message += f"  ({stage}, attempt {attempt}, exit {code})"
+            if init_log.is_file():
+                message += "\n" + init_log.read_text(errors="replace")
+
+        output = log.read_text(errors="replace")
+        print(f"{message.rstrip()}\n{output}".rstrip(), file=sys.stderr)
 
     def record(self, result: Result):
         name = result.key.replace("/", "~")

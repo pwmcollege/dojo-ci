@@ -214,6 +214,33 @@ class MatrixTests(unittest.TestCase):
         summary = self.publish(expected=1)
         self.assertIn("🟠 No result **1**", summary)
 
+    def test_collection_errors_are_distinct_from_missing_execution(self):
+        self.plan(4)
+        self.record(1)
+        reason = "Result collection failed (gh api timed out after 30s)"
+        (self.artifacts / "collection-errors.json").write_text(
+            json.dumps({"2": reason, "3": reason})
+        )
+
+        summary = self.publish("failure", expected=1)
+
+        self.assertIn("🟢 Solved **1**", summary)
+        self.assertIn("🟠 No result **3**", summary)
+        self.assertIn(f"[Jobs 2, 3] {reason}", summary)
+        self.assertEqual(summary.count(reason), 1)
+        self.assertIn("[Job 4] No results", summary)
+
+    def test_incomplete_collection_diagnostics_keep_valid_batches(self):
+        self.plan(2)
+        self.record(1)
+        (self.artifacts / "collection-errors.json").write_text('{"2":')
+
+        summary = self.publish("failure", expected=1)
+
+        self.assertIn("🟢 Solved **1**", summary)
+        self.assertIn("[Job 2] No results", summary)
+        self.assertIn("Collection diagnostics unavailable", summary)
+
     def test_wrong_result_cannot_replace_an_expected_key(self):
         self.plan()
         self.record(1, key="other/test")

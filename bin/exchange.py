@@ -19,6 +19,11 @@ XZ_MARKER = "dojo-ci:v2"
 BATCH_STEP = "Record batch results"
 HISTORY_STEP = "Record timing history"
 API_ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError)
+COLLECTION_ERRORS = "collection-errors.json"
+
+
+class CollectionError(Exception):
+    pass
 
 
 def read_payload(path):
@@ -92,13 +97,43 @@ def decode(log):
 
 def api(path, *, paginate=False):
     repository = os.environ["GITHUB_REPOSITORY"]
-    command = ["gh", "api", f"repos/{repository}/actions/{path}"]
+    endpoint = f"repos/{repository}/actions/{path}"
+    if base := os.getenv("GITHUB_API_URL"):
+        endpoint = f"{base.rstrip('/')}/{endpoint}"
+
+    command = ["gh", "api", endpoint]
 
     if paginate:
         command.extend(["--paginate", "--slurp"])
 
-    result = subprocess.run(command, capture_output=True, timeout=30, check=True)
+    # Actions logs contain ANSI sequences even when gh writes to a pipe.
+    log_request = path.endswith("/logs")
+    if log_request:
+        command.append("--allow-escape-sequences")
+
+    result = subprocess.run(command, capture_output=True, timeout=30, check=False)
+
+    # Older gh versions accept log bytes without the flag.
+    unsupported = b"unknown flag: --allow-escape-sequences"
+    if log_request and result.returncode and unsupported in (result.stderr or b""):
+        result = subprocess.run(
+            command[:-1], capture_output=True, timeout=30, check=False
+        )
+
+    result.check_returncode()
     return result.stdout.decode("utf-8-sig", errors="replace")
+
+
+def error_message(error):
+    if isinstance(error, subprocess.CalledProcessError):
+        stderr = (error.stderr or b"").decode("utf-8", errors="replace").strip()
+        reason = stderr.splitlines()[0] if stderr else f"exit {error.returncode}"
+        return f"gh api failed ({reason})"
+
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"gh api timed out after {error.timeout}s"
+
+    return str(error) or type(error).__name__
 
 
 def latest_jobs(run_id):
@@ -129,6 +164,7 @@ def read_step(job, name):
         return None
 
     path = f"jobs/{job['id']}"
+    failures = {}
 
     # Give the step time to appear before downloading the entire job log.
     step_log = f"steps/{step}/logs"
@@ -138,17 +174,23 @@ def read_step(job, name):
 
         try:
             return measurements(api(f"{path}/{suffix}"))
-        except (*API_ERRORS, zlib.error, lzma.LZMAError):
-            continue
+        except (*API_ERRORS, zlib.error, lzma.LZMAError) as error:
+            source = "Step log" if suffix == step_log else "Job log"
+            failures[source] = error_message(error)
 
-    print(f"::warning::Measurements unavailable for job {job['id']}")
-    return None
+    if failures["Step log"] == failures["Job log"]:
+        raise CollectionError(failures["Step log"])
+
+    raise CollectionError(
+        f"Step log ({failures['Step log']}) / Job log ({failures['Job log']})"
+    )
 
 
 def batch_jobs(run_id, plan):
     expected = plan["batches"].keys()
     details = plan.get("details", {})
     candidates = defaultdict(list)
+    listing_error = None
 
     for delay in (0, 1, 3):
         if delay:
@@ -156,9 +198,11 @@ def batch_jobs(run_id, plan):
 
         try:
             latest = latest_jobs(run_id)
-        except API_ERRORS:
+        except API_ERRORS as error:
+            listing_error = f"Job listing failed ({error_message(error)})"
             continue
 
+        listing_error = None
         candidates.clear()
         completed = set()
 
@@ -183,46 +227,65 @@ def batch_jobs(run_id, plan):
         if completed == expected:
             break
 
-    return candidates
+    return candidates, listing_error
+
+
+def fetch_batch(directory, generation, batch, jobs):
+    failures = []
+    for job in jobs:
+        try:
+            result = read_step(job, BATCH_STEP)
+        except CollectionError as error:
+            failures.append(f"Result collection failed ({error})")
+            continue
+
+        if result is None:
+            failures.append("Batch results were not recorded")
+            continue
+
+        data, raw = result
+        if data.get("generation") != generation or data.get("batch") != batch:
+            failures.append("Report belongs to another plan or batch")
+            continue
+
+        (directory / f"results-{batch}.json").write_bytes(raw)
+        return None
+
+    return " / ".join(dict.fromkeys(failures))
 
 
 def collect(directory):
     plan = json.loads((directory / "plan.json").read_bytes())
-    expected = set(plan["batches"])
+    expected = sorted(plan["batches"], key=int)
+    errors_path = directory / COLLECTION_ERRORS
+    errors_path.unlink(missing_ok=True)
+
     if not expected:
         return
 
     for batch in expected:
         (directory / f"results-{batch}.json").unlink(missing_ok=True)
 
-    candidates = batch_jobs(os.environ["GITHUB_RUN_ID"], plan)
+    candidates, listing_error = batch_jobs(os.environ["GITHUB_RUN_ID"], plan)
 
     def fetch(batch):
-        for job in candidates[batch]:
-            result = read_step(job, BATCH_STEP)
-            if result is None:
-                continue
+        jobs = candidates.get(batch)
+        if not jobs:
+            return listing_error or "No matching matrix job"
 
-            data, raw = result
-            if (
-                data.get("generation") != plan["generation"]
-                or data.get("batch") != batch
-            ):
-                continue
-
-            (directory / f"results-{batch}.json").write_bytes(raw)
-            return batch
-
-        return None
+        return fetch_batch(directory, plan["generation"], batch, jobs)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        found = {batch for batch in pool.map(fetch, candidates) if batch}
+        outcomes = zip(expected, pool.map(fetch, expected), strict=True)
+        errors = {batch: reason for batch, reason in outcomes if reason}
 
-    print(f"Batch results {len(found)}/{len(expected)}")
+    print(f"Batch results {len(expected) - len(errors)}/{len(expected)}")
 
-    if missing := expected - found:
-        labels = ", ".join(sorted(missing, key=int))
-        print(f"::warning::Missing batch results {labels}")
+    if errors:
+        errors_path.write_text(json.dumps(errors))
+        print(f"::warning::Missing batch results {', '.join(errors)}")
+        for batch, reason in errors.items():
+            print(f"[Job {batch}] {reason}")
 
 
 def history(run_id, output):
@@ -241,8 +304,9 @@ def history(run_id, output):
             output.write_bytes(raw)
             return
 
-    except API_ERRORS:
-        pass
+    except (*API_ERRORS, CollectionError) as error:
+        print(f"::warning::Timing history unavailable ({error_message(error)})")
+        return
 
     print("Timing history unavailable")
 

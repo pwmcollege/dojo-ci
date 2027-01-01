@@ -203,7 +203,12 @@ each retry sequence on its worker.
 
 On images with Python, the runner captures initialization output up to
 the exit of `.init`. Services started in the background can keep running
-without delaying the next step.
+without delaying the next step. Failed initialization attempts include
+the exit code and startup output in the test job log.
+
+For privileged challenges on images with firewall tools, preflight
+checks `iptables-legacy` and `ip6tables-legacy` in fresh network
+namespaces. Both commands must be able to read the filter table.
 
 Module and challenge settings override the corresponding repository
 defaults. Both accept `attempts`, `init-timeout`, `test-timeout`,
@@ -455,6 +460,10 @@ the normal Actions logs. There are no downloadable workflow artifacts.
 A failed script or missing result fails the combined check. A failed job
 does not cancel the other jobs. A rerun of failed jobs reuses successful
 results from the same plan. A new plan gets a new set of results.
+
+If a step log is unavailable, the collector retries it and then reads the
+job log. **Job errors** lists affected batches and distinguishes missing
+reports from GitHub CLI errors. Other batches keep their results.
 
 | `summary.mode` | Contents |
 | --- | --- |

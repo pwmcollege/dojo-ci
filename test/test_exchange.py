@@ -183,12 +183,91 @@ class ExchangeTests(unittest.TestCase):
         listing, step = [call.args[0] for call in run.call_args_list]
         self.assertIn("--paginate", listing)
         self.assertIn("--slurp", listing)
-        self.assertIn(
-            "repos/owner/dojo/actions/runs/42/jobs?filter=all&per_page=100", listing
+        self.assertTrue(
+            listing[2].endswith(
+                "repos/owner/dojo/actions/runs/42/jobs?filter=all&per_page=100"
+            )
         )
-        self.assertEqual(
-            step, ["gh", "api", "repos/owner/dojo/actions/jobs/2/steps/9/logs"]
+        self.assertNotIn("--allow-escape-sequences", listing)
+        self.assertEqual(step[:2], ["gh", "api"])
+        self.assertTrue(
+            step[2].endswith("repos/owner/dojo/actions/jobs/2/steps/9/logs")
         )
+        self.assertEqual(step[3:], ["--allow-escape-sequences"])
+
+    def test_older_cli_without_the_log_flag(self):
+        data = self.result().encode()
+        unsupported = b"unknown flag: --allow-escape-sequences\n"
+        with patch.object(subprocess, "run") as run:
+            run.side_effect = [
+                subprocess.CompletedProcess([], 1, b"", unsupported),
+                subprocess.CompletedProcess([], 0, data),
+            ]
+            report, _ = exchange.read_step(job(3), exchange.BATCH_STEP)
+
+        self.assertEqual(report["batch"], "1")
+        first, second = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(first, [*second, "--allow-escape-sequences"])
+        self.sleep.assert_not_called()
+
+    def test_collection_error_keeps_cli_diagnostic_and_valid_reports(self):
+        self.plan(2)
+        reason = "the response contains terminal escape sequences"
+        failed = subprocess.CalledProcessError(1, "gh", stderr=reason.encode())
+        records = {"jobs/1/steps/9/logs": self.result(1)}
+
+        def response(path):
+            if path in records:
+                return records[path]
+            raise failed
+
+        errors = self.root / exchange.COLLECTION_ERRORS
+        with (
+            patch.object(exchange, "latest_jobs", return_value=[job(1), job(2, 2)]),
+            patch.object(exchange, "api", side_effect=response),
+        ):
+            exchange.collect(self.root)
+            self.assertEqual(self.read(1)["batch"], "1")
+            self.assertIsNone(self.read(2))
+            info = json.loads(errors.read_bytes())
+            self.assertEqual(list(info), ["2"])
+            self.assertIn(reason, info["2"])
+            self.assertIn(reason, self.logs.getvalue())
+
+            records["jobs/2/steps/9/logs"] = self.result(2)
+            exchange.collect(self.root)
+
+        self.assertFalse(errors.exists())
+        self.assertEqual(self.read(2)["batch"], "2")
+
+    def test_listing_failure_preserves_already_discovered_jobs(self):
+        self.plan(2)
+        timeout = subprocess.TimeoutExpired("gh api", 30)
+        with (
+            patch.object(
+                exchange, "latest_jobs", side_effect=[[job(1)], timeout, timeout]
+            ),
+            patch.object(exchange, "api", return_value=self.result(1)),
+        ):
+            exchange.collect(self.root)
+
+        self.assertEqual(self.read(1)["batch"], "1")
+        errors = json.loads((self.root / exchange.COLLECTION_ERRORS).read_bytes())
+        self.assertIn("Job listing failed", errors["2"])
+        self.assertIn("gh api timed out after 30s", errors["2"])
+
+    def test_history_error_contains_step_and_fallback_reasons(self):
+        output = self.root / "previous.json"
+        error = subprocess.CalledProcessError(1, "gh", stderr=b"gh: HTTP 403")
+        with (
+            patch.object(exchange, "latest_jobs", return_value=[job(1, None)]),
+            patch.object(exchange, "api", side_effect=["", "", error]),
+        ):
+            exchange.history(41, output)
+
+        self.assertFalse(output.exists())
+        self.assertIn("Missing measurements", self.logs.getvalue())
+        self.assertIn("HTTP 403", self.logs.getvalue())
 
     def test_partial_rerun_retains_only_unrepeated_jobs(self):
         self.plan(2)

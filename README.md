@@ -190,9 +190,20 @@ choose a directory or `./bin/solve.sh --help` to list the available options.
 
 ### Local checks
 
+The test suite runs the installed GitHub CLI against a local HTTP
+server. It needs no GitHub account or network access.
+
 ```bash
 python3 -m unittest discover -s test -v
 ./test/selection.sh
+```
+
+To verify a completed run, authenticate `gh` with read access to its
+Actions logs. Replay checks every recorded script against the original
+plan, including failed tests. It leaves the GitHub run unchanged.
+
+```bash
+./test/replay.py OWNER/REPO RUN_ID
 ```
 
 ### Docker fixture

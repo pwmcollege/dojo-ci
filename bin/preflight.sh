@@ -10,20 +10,6 @@ note() {
   printf '%-22s %s\n' "$1" "$2"
 }
 
-# Docker's nftables backend may leave ip_tables unloaded.
-if [ -r /proc/modules ] && ! grep -q '^ip_tables ' /proc/modules; then
-
-  if sudo -n modprobe ip_tables iptable_filter 2>/dev/null; then
-    note "host ip_tables" "loaded"
-  else
-    note "host ip_tables" "FAILED (module unavailable)"
-    status=1
-  fi
-
-else
-  note "host ip_tables" "present"
-fi
-
 docker run -d --rm --name "$container" --platform linux/amd64 \
   --user 0 --cap-add SYS_PTRACE --cap-add SYS_ADMIN --cap-add NET_ADMIN \
   --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
@@ -34,26 +20,53 @@ docker run -d --rm --name "$container" --platform linux/amd64 \
 
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 
-probe() {
-  local label=$1 missing=$2
-  shift 2
+has_command() {
+  docker exec "$container" sh -c 'command -v "$1" >/dev/null' sh "$1"
+}
 
-  if ! docker exec "$container" sh -c "command -v $missing >/dev/null 2>&1"; then
-    note "$label" "skipped ($missing not in image)"
+probe_filter() {
+  local tool=$1 tables=$2 filter=$3 out
+
+  if ! has_command "$tool"; then
+    note "$tool" "FAILED (install $tool in $image)"
+    status=1
     return
   fi
 
-  if out=$(docker exec "$container" sh -c "$*" 2>&1); then
-    note "$label" "ok"
+  # The Docker host may have built-in filters or run in a separate VM.
+  if [ ! -d "/sys/module/$filter" ] && command -v modprobe >/dev/null; then
+    if ! sudo -n modprobe -a "$tables" "$filter"; then
+      note "host $filter" "module load unavailable, checking the container"
+    fi
+  fi
+
+  if out=$(docker exec "$container" unshare --net "$tool" -t filter -S 2>&1); then
+    note "$tool" "ok (filter table in fresh network namespace)"
   else
-    note "$label" "FAILED: ${out:-no output}"
+    note "$tool" "FAILED (${out:-no output})"
+    note "Docker host" "Check $tables and $filter support for the running kernel"
     status=1
   fi
 }
 
-probe "netns" ip 'ip netns add probe && ip netns del probe'
+if has_command ip; then
+  if out=$(docker exec "$container" sh -c 'ip netns add probe && ip netns del probe' 2>&1); then
+    note "netns" "ok"
+  else
+    note "netns" "FAILED (${out:-no output})"
+    status=1
+  fi
+else
+  note "netns" "skipped (ip not in image)"
+fi
 
-probe "iptables-legacy" iptables-legacy 'iptables-legacy -S >/dev/null'
+if has_command iptables-legacy || has_command ip6tables-legacy ||
+   has_command iptables || has_command ip6tables; then
+  probe_filter iptables-legacy ip_tables iptable_filter
+  probe_filter ip6tables-legacy ip6_tables ip6table_filter
+else
+  note "legacy netfilter" "skipped (no firewall tools in image)"
+fi
 
 if out=$(docker exec -i "$container" unshare -m python3 -I - \
            < "$(dirname "${BASH_SOURCE[0]}")/pivot-root-probe.py" 2>&1); then

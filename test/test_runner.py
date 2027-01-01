@@ -641,6 +641,57 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(
             (logs / "demo~one.attempt-1.init.log").read_text(), "startup one\n"
         )
+        self.assertNotIn("startup one", output)
+        self.assertNotIn("startup two", output)
+
+    def test_init_errors_are_visible_before_a_retry(self):
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ ! -f "$1/first" ]; then
+                touch "$1/first"
+                echo "startup error" > "$INIT_LOG"
+                echo "init 0.15" > "$TIMING_FILE"
+                echo "init" > "$FAILURE_FILE"
+                exit 1
+            fi
+
+            echo "startup complete" > "$INIT_LOG"
+            echo "checked" > "$VERDICT_FILE"
+            """,
+        )
+        output = self.run_suite("--only", "demo/one")
+
+        self.assertIn("demo/one/public/test", output)
+        self.assertIn("initialization", output)
+        self.assertEqual(output.count("startup error"), 1)
+        self.assertNotIn("startup complete", output)
+        self.assertIn("FLAKY", output)
+
+    def test_init_timeout_keeps_startup_and_runtime_diagnostics(self):
+        self.script(
+            "boot-and-run.sh",
+            """
+            echo "still starting" > "$INIT_LOG"
+            echo "init-timeout" > "$FAILURE_FILE"
+            echo "runtime diagnostic"
+            exit 124
+            """,
+        )
+        output = self.run_suite("--only", "demo/one", "--attempts", "1", expected=1)
+
+        self.assertIn("initialization timeout", output)
+        self.assertIn("still starting", output)
+        self.assertIn("runtime diagnostic", output)
+        self.assertIn("🔴 Failed **1**", self.summary.read_text())
+
+    def test_init_failure_without_output_identifies_stage_and_exit(self):
+        self.script("boot-and-run.sh", 'echo init > "$FAILURE_FILE"\nexit 3')
+        output = self.run_suite("--only", "demo/one", expected=1)
+
+        self.assertIn("initialization", output)
+        self.assertIn("exit 3", output)
+        self.assertNotIn("Traceback", output)
 
     def test_retries_cannot_reuse_a_previous_verdict(self):
         self.script(
@@ -767,6 +818,62 @@ class RunnerTests(unittest.TestCase):
         output = self.run_suite("--batch", self.results / "plan.json", "1", expected=1)
 
         self.assertIn("Test directory differs from plan", output)
+
+    def run_preflight(self, expected=0, **env):
+        self.script("modprobe", "exit 0")
+        self.script("sudo", 'echo "$*" >> "$CALLS"\nexit "${MODULE_STATUS:-0}"')
+        self.script(
+            "docker",
+            """
+            echo "$*" >> "$CALLS"
+            case "$*" in
+              *"command -v "*" sh ip6tables-legacy")
+                test "${IPV6_BINARY:-present}" = present ;;
+              *"unshare --net ip6tables-legacy -t filter -S")
+                if [ "${IPV6_FILTER:-ok}" != ok ]; then
+                  echo "IPv6 filter table unavailable" >&2
+                  exit 1
+                fi ;;
+            esac
+            """,
+        )
+        self.calls = self.root / "calls"
+        return self.run_command(
+            [self.bin / "preflight.sh", "fixture"],
+            expected=expected,
+            CALLS=str(self.calls),
+            **env,
+        )
+
+    def test_preflight_checks_both_legacy_tables_in_new_namespaces(self):
+        output = self.run_preflight()
+        calls = self.calls.read_text()
+
+        for tool in ("iptables-legacy", "ip6tables-legacy"):
+            self.assertIn(f"unshare --net {tool} -t filter -S", calls)
+
+        if not Path("/sys/module/ip6table_filter").exists():
+            self.assertIn("modprobe -a ip6_tables ip6table_filter", calls)
+
+        self.assertEqual(
+            output.count("ok (filter table in fresh network namespace)"), 2
+        )
+        self.assertIn("rm -f dojoci-preflight-", calls)
+
+    def test_preflight_accepts_working_builtin_filter(self):
+        self.run_preflight(MODULE_STATUS="1")
+        self.assertIn("unshare --net ip6tables-legacy", self.calls.read_text())
+
+    def test_preflight_identifies_missing_legacy_binary(self):
+        output = self.run_preflight(expected=1, IPV6_BINARY="absent")
+        self.assertIn("install ip6tables-legacy in fixture", output)
+        self.assertNotIn("unshare --net ip6tables ", self.calls.read_text())
+
+    def test_preflight_identifies_missing_kernel_support(self):
+        output = self.run_preflight(expected=1, IPV6_FILTER="absent")
+        self.assertIn("IPv6 filter table unavailable", output)
+        self.assertIn("ip6_tables and ip6table_filter", output)
+        self.assertIn("rm -f dojoci-preflight-", self.calls.read_text())
 
     def test_each_required_image_gets_one_preflight(self):
         (self.dojo / "dojo.yml").write_text(

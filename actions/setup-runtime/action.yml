@@ -97,5 +97,4 @@ runs:
       if: inputs.planning != 'true'
       shell: bash
       run: |
-        sudo modprobe ip_tables iptable_filter
-        grep -q '^ip_tables ' /proc/modules
+        sudo modprobe -a ip_tables iptable_filter

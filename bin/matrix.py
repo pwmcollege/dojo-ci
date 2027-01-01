@@ -10,7 +10,7 @@ from pathlib import Path
 from time import time
 
 from batches import load_plan
-from exchange import read_payload
+from exchange import COLLECTION_ERRORS, read_payload
 from history import write_timings
 from report import Result, TestResult, report
 
@@ -207,6 +207,20 @@ def merge_results(plan, rows):
         yield Result(key, verdict, seconds, attempts, tests)
 
 
+def read_collection_errors(directory):
+    path = directory / COLLECTION_ERRORS
+    if not path.exists():
+        return {}
+
+    errors = json.loads(path.read_bytes())
+    if not isinstance(errors, dict) or not all(
+        isinstance(reason, str) for reason in errors.values()
+    ):
+        raise ValueError("Invalid collection diagnostics")
+
+    return errors
+
+
 def summarize(directory, status, summary_mode=None):
     plan = load_plan(directory / "plan.json")
     results = [Result(key, "untested") for key in plan["untested"]]
@@ -217,6 +231,13 @@ def summarize(directory, status, summary_mode=None):
     batches = {}
     starts = []
     finishes = []
+    unavailable = defaultdict(list)
+
+    try:
+        collection = read_collection_errors(directory)
+    except (OSError, ValueError) as error:
+        collection = {}
+        warnings.append(f"Collection diagnostics unavailable ({error})")
 
     for batch, keys in plan["batches"].items():
         image = plan["details"][batch]["image"]
@@ -225,11 +246,12 @@ def summarize(directory, status, summary_mode=None):
 
         try:
             rows, data = read_results(path, plan, batch)
+        except FileNotFoundError:
+            unavailable[collection.get(batch, "No results")].append(batch)
+            results.extend(Result(key, "missing") for key in keys)
+            continue
         except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
-            reason = (
-                "No results" if isinstance(error, FileNotFoundError) else str(error)
-            )
-            issues.append(f"[Job {batch}] {reason}")
+            issues.append(f"[Job {batch}] {error}")
             results.extend(Result(key, "missing") for key in keys)
             continue
 
@@ -241,6 +263,10 @@ def summarize(directory, status, summary_mode=None):
 
         if image_id := batches[batch].get("image_id"):
             images[image].add(image_id)
+
+    for reason, missing in unavailable.items():
+        label = "Job" if len(missing) == 1 else "Jobs"
+        issues.append(f"[{label} {', '.join(missing)}] {reason}")
 
     for image, identifiers in images.items():
         if len(identifiers) > 1:
