@@ -3,12 +3,54 @@ import os
 import subprocess
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 BIN = REPO / "bin"
+BRANCH = "feature/tests+docs@v2"
+
+
+def push(number, sha, **fields):
+    return {
+        "event": "push",
+        "conclusion": "success",
+        "head_branch": BRANCH,
+        "head_sha": sha,
+        "run_number": number,
+        **fields,
+    }
+
+
+class RunHistory(BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = urlsplit(self.path)
+        query = parse_qs(url.query)
+        self.server.requests.append(
+            (url.path, query, self.headers.get("Authorization"))
+        )
+
+        if self.server.status != 200:
+            self.send_error(self.server.status)
+            return
+
+        page = int(query.get("page", ["1"])[0])
+        self.send_response(200)
+
+        if page < len(self.server.pages):
+            self.send_header("Link", f'<{url.path}?page={page + 1}>; rel="next"')
+
+        self.end_headers()
+        self.wfile.write(
+            json.dumps({"workflow_runs": self.server.pages[page - 1]}).encode()
+        )
+
+    def log_message(self, *args):
+        pass
 
 
 class WorkflowTests(unittest.TestCase):
@@ -69,9 +111,8 @@ class WorkflowTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.touch()
 
-    def test_scope_precedence(self):
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
-        subprocess.run(
+    def git(self, *args):
+        return subprocess.check_output(
             [
                 "git",
                 "-c",
@@ -80,18 +121,48 @@ class WorkflowTests(unittest.TestCase):
                 "user.email=fixture@example.test",
                 "-c",
                 "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "Fixture",
+                *args,
             ],
             cwd=self.root,
-            check=True,
-        )
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=self.root, text=True
+            text=True,
         ).strip()
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("commit", "-q", "--allow-empty", "-m", "Fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def history(self, *pages, status=200):
+        server = HTTPServer(("127.0.0.1", 0), RunHistory)
+        server.pages = pages
+        server.requests = []
+        server.status = status
+
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+        self.push_env = {
+            "GITHUB_API_URL": f"http://127.0.0.1:{server.server_port}/api/v3",
+            "GITHUB_REPOSITORY": "example/dojo",
+            "GITHUB_WORKFLOW_REF": f"example/dojo/.github/workflows/check.yml@refs/heads/{BRANCH}",
+            "GITHUB_REF_TYPE": "branch",
+            "GITHUB_REF_NAME": BRANCH,
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_RUN_NUMBER": "10",
+            "GH_TOKEN": "fixture",
+        }
+        return server.requests
+
+    def resolve_push(self, **settings):
+        env = {**self.push_env, **settings}
+        return self.run_script("since-ref.sh", **env)["since"]
+
+    def test_scope_precedence(self):
+        self.git("init", "-q")
+        sha = self.commit()
 
         cases = [
             ("auto", "", "", sha, sha),
@@ -110,6 +181,95 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(output["since"], expected)
 
         self.run_script("since-ref.sh", BASE_REF="unknown", MODE="auto", expected=1)
+
+    def test_push_includes_changes_since_last_success(self):
+        self.git("init", "-q")
+        self.fixture(count=4)
+        base = self.commit()
+
+        commits = []
+        for index in range(3):
+            path = self.root / f"tests/public/module-{index}/one/test"
+            path.write_text("updated")
+            commits.append(self.commit())
+
+        cancelled, failed, head = commits
+        requests = self.history(
+            [
+                push(9, failed, conclusion="failure"),
+                push(8, cancelled, conclusion="cancelled"),
+                push(7, head, event="workflow_dispatch"),
+                push(6, head, head_branch="another-branch"),
+                push(5, base),
+                push(4, "1" * 40),
+            ]
+        )
+
+        since = self.resolve_push(BASE_SHA=failed)
+        self.assertEqual(since, base)
+        self.generate(SINCE=since)
+        self.assertEqual(
+            json.loads(self.plan.read_text())["selected"],
+            ["module-0/one", "module-1/one", "module-2/one"],
+        )
+
+        self.assertEqual(len(requests), 1)
+        path, query, auth = requests[0]
+
+        self.assertEqual(
+            path, "/api/v3/repos/example/dojo/actions/workflows/check.yml/runs"
+        )
+        self.assertEqual(query["branch"], [BRANCH])
+        self.assertEqual(query["event"], ["push"])
+        self.assertEqual(query["status"], ["success"])
+        self.assertEqual(auth, "Bearer fixture")
+
+    def test_rerun_skips_current_and_newer_runs_across_pages(self):
+        self.git("init", "-q")
+        base = self.commit()
+        head = self.commit()
+        requests = self.history([push(11, head), push(10, head)], [push(9, base)])
+
+        self.assertEqual(self.resolve_push(), base)
+        self.assertEqual([query["page"] for _, query, _ in requests], [["1"], ["2"]])
+
+    def test_push_without_usable_history_runs_everything(self):
+        self.git("init", "-q")
+        self.fixture()
+        before = self.commit()
+        other = self.commit()
+        self.git("checkout", "-q", "--detach", before)
+
+        for runs, status in [
+            ([], 200),
+            (None, 200),
+            ([push(9, "1" * 40)], 200),
+            ([push(9, other)], 200),
+            ([], 403),
+            ([], 503),
+        ]:
+            with self.subTest(runs=runs, status=status):
+                self.history(runs, status=status)
+                since = self.resolve_push(BASE_SHA=before)
+                self.assertEqual(since, "")
+
+                self.generate(SINCE=since)
+                self.assertEqual(len(json.loads(self.plan.read_text())["selected"]), 3)
+
+    def test_other_scopes_do_not_query_push_history(self):
+        self.git("init", "-q")
+        base = self.commit()
+        requests = self.history([])
+
+        self.assertEqual(self.resolve_push(ONLY="m/c"), "")
+        self.assertEqual(self.resolve_push(MODE="all"), "")
+        self.assertEqual(self.resolve_push(BASE_REF="HEAD"), base)
+        self.assertEqual(self.resolve_push(GITHUB_REF_TYPE="tag"), "")
+        self.assertEqual(self.resolve_push(GITHUB_EVENT_NAME="workflow_dispatch"), "")
+        self.assertEqual(
+            self.resolve_push(GITHUB_EVENT_NAME="pull_request", BASE_SHA=base), base
+        )
+        self.assertEqual(requests, [])
 
     def test_explicit_scope_and_isolation(self):
         self.fixture()
@@ -174,6 +334,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(list(self.workflow["on"]), ["workflow_call"])
         jobs = self.workflow["jobs"]
         self.assertEqual(set(jobs), {"plan", "test", "challenges"})
+
+        steps = {step["name"]: step for step in jobs["plan"]["steps"]}
+        self.assertEqual(steps["Checkout dojo"]["with"]["fetch-depth"], "0")
+        scope = steps["Resolve base commit"]["env"]
+        self.assertEqual(scope["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
+        self.assertEqual(scope["GH_TOKEN"], "${{ github.token }}")
 
         test = jobs["test"]
         self.assertEqual(test["strategy"]["fail-fast"], "false")

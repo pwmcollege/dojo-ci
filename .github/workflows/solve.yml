@@ -139,9 +139,6 @@ on:
         description: GHCR token
         required: false
 
-permissions:
-  contents: read
-
 jobs:
   plan:
     name: Plan jobs
@@ -184,7 +181,8 @@ jobs:
           MODE: ${{ inputs.mode }}
           ONLY: ${{ inputs.only }}
           BASE_REF: ${{ inputs.base-ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: .dojo-ci/bin/since-ref.sh
 
       - name: Generate matrix
@@ -226,6 +224,9 @@ jobs:
     if: needs.plan.outputs.matrix != '[]'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ matrix.batch.timeout }}
+    permissions:
+      contents: read
+
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.max-parallel || 8 }}
@@ -330,6 +331,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes || 60 }}
+    permissions:
+      contents: read
+
     outputs:
       totals: ${{ steps.summary.outputs.totals }}
 

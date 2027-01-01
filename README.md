@@ -18,8 +18,12 @@ on:
   push:
     branches-ignore: [main]
 
+permissions:
+  actions: read
+  contents: read
+
 concurrency:
-  group: solve-${{ github.ref }}
+  group: solve-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,10 +36,13 @@ jobs:
 Use `solve / challenges` as the required status check. Individual test job
 names vary by image and batch.
 
-By default, pull requests compare against the base commit and pushes compare
-against the previous branch tip. Without a comparison commit, the workflow
-runs the full suite. See [challenge selection](docs/consumer-setup.md#selection)
-and [manual and scheduled runs](docs/consumer-setup.md#manual-and-scheduled-runs).
+Pushes compare against the last successful push run of the same workflow
+on the same branch. Changes from failed or canceled runs stay in scope.
+Pull requests compare against the PR base. Without a usable base, the
+workflow runs the full suite.
+
+See [challenge selection](docs/consumer-setup.md#selection) and
+[manual and scheduled runs](docs/consumer-setup.md#manual-and-scheduled-runs).
 
 ### Test discovery
 
@@ -106,7 +113,7 @@ Public GHCR images support anonymous pulls.
 | Input | Type | Default | Description |
 | --- | --- | --- | --- |
 | `mode` | string | `auto` | `auto` selects affected challenges. `all` runs the full suite |
-| `base-ref` | string | Event base | Comparison ref for `auto` |
+| `base-ref` | string | [Automatic](docs/consumer-setup.md#selection) | Comparison ref for `auto` |
 | `only` | string | Empty | Whitespace-separated `module/challenge` IDs. Overrides `mode` and `base-ref` |
 | `tests-dir` | string | `tests` | Root directory for public and private tests |
 | `require-solve` | string | `"false"` | Require a runnable private test for every selected challenge |

@@ -68,8 +68,12 @@ on:
   push:
     branches-ignore: [main]
 
+permissions:
+  actions: read
+  contents: read
+
 concurrency:
-  group: solve-${{ github.ref }}
+  group: solve-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -93,8 +97,17 @@ The first matching row determines scope.
 | `mode: all` | Full suite |
 | Explicit `base-ref` in `auto` mode | Changes since the supplied ref |
 | Pull request | Changes since the base commit |
-| Push | Changes since the previous tip |
-| No usable event base | Full suite |
+| Branch push | Changes since the last successful push run of this workflow on the same branch |
+| No usable base | Full suite |
+
+The planner reads [workflow runs](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow)
+in the calling repository. It uses the caller's token permissions. Private
+repositories need `actions: read` for run history and `contents: read` for checkout.
+
+Failed or canceled pushes leave the comparison commit unchanged. Manual runs,
+scheduled runs and pull requests never advance it. A rerun considers only
+earlier run numbers. If the lookup fails, no push has succeeded yet, or the
+commit is no longer in the branch history, the planner selects the full suite.
 
 Unknown challenge IDs and an unresolved explicit `base-ref` fail planning.
 Shared test files and symlink targets select dependent challenges.
@@ -130,6 +143,10 @@ on:
         description: Concurrent jobs
         type: number
         default: 0
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
   solve:

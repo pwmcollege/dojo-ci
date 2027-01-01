@@ -24,6 +24,16 @@ elif [ -n "${BASE_REF:-}" ]; then
   fi
 
   emit "$commit" "Base: $commit"
+elif [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF_TYPE:-} == branch ]]; then
+  base=$("$(dirname "$0")/push-base.py")
+
+  if [[ -z $base ]]; then
+    emit "" "Scope: all (no usable push history)"
+  elif git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+    emit "$base" "Last successful push: $base"
+  else
+    emit "" "Scope: all (last successful push outside branch history)"
+  fi
 elif [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
   emit "$base" "Base: $base"
 else
