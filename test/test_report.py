@@ -80,12 +80,19 @@ class ReportTests(unittest.TestCase):
 
         text = self.summary.read_text()
         self.assertEqual(text.count("## Solve summary"), 1)
+        self.assertNotIn("\N{MIDDLE DOT}", text)
         self.assertIn("Tested **3/8**", text)
         self.assertIn("Elapsed **7s**", text)
         self.assertIn("Challenge time **12s**", text)
         self.assertIn("Flaky tests **1**", text)
         self.assertIn("Locked private tests (1)", text)
         self.assertIn("| `demo` | 2 / 5 | 12s |", text)
+        self.assertIn(
+            "<details><summary>Solve time by module</summary>\n\n| Module |", text
+        )
+        self.assertIn(
+            "<details><summary>Solve time by challenge</summary>\n\n| Challenge |", text
+        )
 
         for label in report.LABELS.values():
             self.assertIn(f"{label} **1**", text)
@@ -93,7 +100,7 @@ class ReportTests(unittest.TestCase):
     def test_compact_summary_keeps_errors_and_full_downloads(self):
         test = TestResult("test_a", "failed", 4, 3)
         results = [Result("demo/one", "failed", 4, 3, (test,))]
-        issues = ["Job 2 · No results"]
+        issues = ["[Job 2] No results"]
 
         self.publish(results, expected=1, issues=issues, summary_mode="compact")
 
@@ -101,7 +108,9 @@ class ReportTests(unittest.TestCase):
         self.assertIn(issues[0], text)
         self.assertIn("**Failed**\n\n- `demo/one`", text)
         self.assertIn("| `demo` | 0 / 1 | 4s |", text)
-        self.assertNotIn("<details>", text)
+        self.assertEqual(text.count("<details>"), 1)
+        self.assertIn("<details><summary>Solve time by module</summary>", text)
+        self.assertNotIn("Solve time by challenge", text)
         self.assertNotIn("test_a", text)
 
         self.assertEqual(self.challenges.read_text(), "demo\tone\tfailed\t4\n")
@@ -113,7 +122,9 @@ class ReportTests(unittest.TestCase):
     def test_no_selection(self):
         self.publish([])
 
-        self.assertIn("No affected challenges", self.summary.read_text())
+        text = self.summary.read_text()
+        self.assertIn("No affected challenges", text)
+        self.assertNotIn("<details>", text)
         self.assertEqual(self.challenges.read_text(), "")
         self.assertEqual(self.tests.read_text(), "")
         self.assertFalse(any(json.loads(self.data.read_text())["totals"].values()))
@@ -150,11 +161,11 @@ class ReportTests(unittest.TestCase):
             for index in range(1200)
         ]
 
-        self.publish(results, expected=1, total=1200, issues=["Job 1 · Setup failed"])
+        self.publish(results, expected=1, total=1200, issues=["[Job 1] Setup failed"])
 
         text = self.summary.read_text()
         self.assertLessEqual(self.summary.stat().st_size, 1024 * 1024)
-        self.assertIn("Job 1 · Setup failed", text)
+        self.assertIn("[Job 1] Setup failed", text)
         self.assertIn("Tested **1200/1200**", text)
         self.assertEqual(text.count("<details>"), text.count("</details>"))
         self.assertEqual(text.count("| 🟡 Checked | 1s |"), 1200)
@@ -162,7 +173,7 @@ class ReportTests(unittest.TestCase):
         displayed = text.count("| `test` | 🟡 Checked | 1 | 1.00s |")
         self.assertGreater(displayed, 0)
         self.assertLess(displayed, 1200)
-        self.assertIn(f"**Omitted rows** · {1200 - displayed} tests", text)
+        self.assertIn(f"**Omitted rows** {1200 - displayed} tests", text)
         self.assertEqual(len(self.challenges.read_text().splitlines()), 1200)
         self.assertEqual(len(self.tests.read_text().splitlines()), 1200)
         self.assertEqual(len(json.loads(self.data.read_text())["results"]), 1200)
@@ -170,14 +181,14 @@ class ReportTests(unittest.TestCase):
     def test_omission_counts_include_each_affected_section(self):
         tests = (TestResult("test", "checked", 1, 1),)
         rows = [Result(f"demo/{i}", "checked", 1, 1, tests) for i in range(100)]
-        issues = ["Too large" * 200, "Job 1 · Report failed"]
+        issues = ["Too large" * 200, "[Job 1] Report failed"]
 
         with patch.object(report, "SUMMARY_BYTES", 1024):
             self.publish(rows, expected=1, total=100, issues=issues)
 
         text = self.summary.read_text()
         self.assertLessEqual(self.summary.stat().st_size, 1024)
-        self.assertIn("Job 1 · Report failed", text)
+        self.assertIn("[Job 1] Report failed", text)
         self.assertNotIn("Too large", text)
         self.assertEqual(json.loads(self.data.read_text())["issues"], issues)
         self.assertIn("1 error", text)

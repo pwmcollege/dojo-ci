@@ -142,7 +142,7 @@ class RunnerTests(unittest.TestCase):
         )
 
         self.assertTrue((self.dojo / "pull").exists())
-        self.assertNotIn("All challenges", self.summary.read_text())
+        self.assertNotIn("Solve time by challenge", self.summary.read_text())
 
     def test_action_retry_and_timeout_overrides(self):
         self.script("boot-and-run.sh", 'echo "$TEST_TIMEOUT" >> "$1/timeouts"\nexit 1')

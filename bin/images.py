@@ -257,7 +257,7 @@ def pull_image(image, metadata):
 
         if error.stderr:
             print(error.stderr, file=sys.stderr)
-            reason += f" · {error.stderr.splitlines()[-1]}"
+            reason += f". {error.stderr.splitlines()[-1]}"
 
         raise ImageError(reason, metadata) from error
     finally:

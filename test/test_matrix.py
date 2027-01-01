@@ -78,6 +78,7 @@ class MatrixTests(unittest.TestCase):
 
         summary = self.summary.read_text()
         self.assertEqual(summary.count("## Solve summary"), 1)
+        self.assertNotIn("\N{MIDDLE DOT}", summary)
 
         return summary
 
@@ -125,6 +126,7 @@ class MatrixTests(unittest.TestCase):
     def test_five_modules_use_five_jobs_and_one_summary(self):
         matrix = self.plan(5)
         self.assertEqual([job["id"] for job in matrix], ["1", "2", "3", "4", "5"])
+        self.assertEqual(matrix[0]["name"], "#001 fixture:1")
 
         for job in range(1, 6):
             self.record(job)
@@ -185,7 +187,7 @@ class MatrixTests(unittest.TestCase):
 
         self.assertIn("Tested **3/5**", summary)
         self.assertIn("Passed **2**", summary)
-        self.assertIn("Job 4 · No results", summary)
+        self.assertIn("[Job 4] No results", summary)
 
     def test_empty_matrix_is_successful(self):
         subprocess.run(["git", "init", "-q"], cwd=self.dojo, check=True)
@@ -218,7 +220,7 @@ class MatrixTests(unittest.TestCase):
 
         summary = self.publish("failure", expected=1)
 
-        self.assertIn("Matrix status · failure", summary)
+        self.assertIn("Unexpected matrix status 'failure'", summary)
 
     def test_invalid_verdict_preserves_other_jobs(self):
         self.plan(2)
@@ -248,7 +250,7 @@ class MatrixTests(unittest.TestCase):
         self.record(2, "checked", attempts=2, tests=[test])
         summary = self.publish("failure", expected=1)
 
-        self.assertIn("Job 1 · Insufficient space for fixture:1", summary)
+        self.assertIn("[Job 1] Insufficient space for fixture:1", summary)
         self.assertIn("🟠 No result **1**", summary)
         self.assertIn("🟡 Checked **1**", summary)
         self.assertIn("Flaky tests **1**", summary)
@@ -318,7 +320,7 @@ class MatrixTests(unittest.TestCase):
 
         summary = self.publish("failure", expected=1)
 
-        self.assertIn("Incomplete job · 2 missing", summary)
+        self.assertIn("Incomplete job (2 missing)", summary)
         self.assertIn("🟡 Checked **1**", summary)
         self.assertIn("🟠 No result **2**", summary)
 
@@ -378,7 +380,7 @@ class MatrixTests(unittest.TestCase):
         )
 
         summary = self.publish("failure", expected=1)
-        self.assertIn("Job 3 · Unlock failed", summary)
+        self.assertIn("[Job 3] Unlock failed", summary)
         self.assertIn("🟢 Solved **1**", summary)
         self.assertIn("🟠 No result **2**", summary)
 
@@ -401,7 +403,8 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("🟠 No result **3**", summary)
 
     def test_shared_reference_with_different_image_ids(self):
-        self.plan(2, "--target-jobs", "2", shared=True)
+        matrix = self.plan(2, "--target-jobs", "2", shared=True)
+        self.assertEqual(matrix[1]["name"], "#002 fixture:shared (2/2)")
 
         for batch in (1, 2):
             self.record(batch)

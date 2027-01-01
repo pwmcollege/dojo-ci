@@ -127,7 +127,7 @@ def read_results(path, plan, batch):
         raise ValueError("Result keys differ from plan")
 
     if not data["complete"]:
-        data["issues"].append(f"Incomplete job · {len(remaining)} missing")
+        data["issues"].append(f"Incomplete job ({len(remaining)} missing)")
         results.extend(Result(key, "missing") for key in sorted(remaining))
 
     return results, data
@@ -154,12 +154,12 @@ def summarize(directory, status, summary_mode="auto"):
             reason = (
                 "No results" if isinstance(error, FileNotFoundError) else str(error)
             )
-            issues.append(f"Job {batch} · {reason}")
+            issues.append(f"[Job {batch}] {reason}")
             results.extend(Result(key, "missing") for key in keys)
             continue
 
         results.extend(rows)
-        issues.extend(f"Job {batch} · {issue}" for issue in data["issues"])
+        issues.extend(f"[Job {batch}] {issue}" for issue in data["issues"])
         starts.append(data["started"])
         finishes.append(data["finished"])
         batches[batch] = data["metadata"]
@@ -170,7 +170,7 @@ def summarize(directory, status, summary_mode="auto"):
     for image, identifiers in images.items():
         if len(identifiers) > 1:
             warnings.append(
-                f"Image IDs differ for {image} · {', '.join(sorted(identifiers))}"
+                f"Image IDs differ for {image} ({', '.join(sorted(identifiers))})"
             )
 
     elapsed = int(max(finishes) - min(starts)) if starts else 0
@@ -178,7 +178,7 @@ def summarize(directory, status, summary_mode="auto"):
     failed = any(result.verdict == "failed" for result in results)
 
     if status != expected_status and not failed and not issues:
-        issues.append(f"Matrix status · {status}")
+        issues.append(f"Unexpected matrix status '{status}'")
 
     metadata = {"images": len(images), "jobs": len(plan["batches"]), "batches": batches}
 

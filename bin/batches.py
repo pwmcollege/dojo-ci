@@ -29,7 +29,7 @@ def job_timeout(tasks, args, workers, batch):
         timeout = min(estimate, HOSTED_MINUTES)
 
     if estimate > timeout:
-        print(f"Job {batch} · Estimated budget {estimate}m · Timeout {timeout}m")
+        print(f"Job {batch}  Estimated budget {estimate}m  Timeout {timeout}m")
 
     return timeout
 
@@ -62,7 +62,10 @@ def write_plan(directory, total, selected, plan, args, workers):
         shards[image] += 1
 
         timeout = job_timeout(tasks, args, workers, batch)
-        name = f"{image} · {shards[image]}/{images[image]} · #{index:03}"
+        name = f"#{index:03} {image}"
+
+        if images[image] > 1:
+            name += f" ({shards[image]}/{images[image]})"
 
         matrix.append({"id": batch, "name": name, "timeout": timeout})
         batches[batch] = [task.key for task in tasks]
@@ -73,7 +76,7 @@ def write_plan(directory, total, selected, plan, args, workers):
             "timeout": timeout,
         }
 
-        print(f"{name} · Challenges {len(tasks)} · Timeout {timeout}m")
+        print(f"{name}  Challenges {len(tasks)}  Timeout {timeout}m")
 
     # Keep full assignments in the artifact, separate from size-limited job outputs.
     data = {
@@ -98,17 +101,17 @@ def write_plan(directory, total, selected, plan, args, workers):
             print(f"matrix={json.dumps(matrix)}", file=stream)
 
     print(
-        f"Selected {len(selected)}/{total} · Runnable {len(plan.runnable)} "
-        f"· No test {len(plan.untested)}"
+        f"Selected {len(selected)}/{total}  Runnable {len(plan.runnable)}  "
+        f"No test {len(plan.untested)}"
     )
     print(
-        f"Images {len(images)} · Jobs {len(jobs)} · Max parallel {args.max_parallel or 8}"
+        f"Images {len(images)}  Jobs {len(jobs)}  Max parallel {args.max_parallel or 8}"
     )
 
     if jobs:
         largest = max(map(len, jobs))
         tests = sum(len(task.tests) for task in plan.runnable)
-        print(f"Largest batch {largest} · Tests {tests} · Workers {workers}")
+        print(f"Largest batch {largest}  Tests {tests}  Workers {workers}")
 
     if args.target_jobs and args.target_jobs != len(jobs):
         if len(jobs) > args.target_jobs:
@@ -118,9 +121,9 @@ def write_plan(directory, total, selected, plan, args, workers):
         else:
             reason = "Runnable challenges"
 
-        print(f"{reason} · Requested {args.target_jobs} · Planned {len(jobs)}")
+        print(f"{reason}  Requested {args.target_jobs}  Planned {len(jobs)}")
     elif len(jobs) == MATRIX_LIMIT:
-        print(f"Matrix limit {MATRIX_LIMIT} · Largest batch {largest}")
+        print(f"Matrix limit {MATRIX_LIMIT}  Largest batch {largest}")
 
 
 def validate_plan(data):
@@ -161,10 +164,10 @@ def verify_assignment(data, batch, tasks):
     expected = data["details"][batch]
 
     if test_names(tasks) != expected["tests"]:
-        raise ValueError(f"Job {batch} · Tests differ from plan")
+        raise ValueError(f"[Job {batch}] Tests differ from plan")
 
     if {task.image for task in tasks} != {expected["image"]}:
-        raise ValueError(f"Job {batch} · Image differs from plan")
+        raise ValueError(f"[Job {batch}] Image differs from plan")
 
     if [task.key for task in tasks if task.privileged] != expected["privileged"]:
-        raise ValueError(f"Job {batch} · Runtime settings differ from plan")
+        raise ValueError(f"[Job {batch}] Runtime settings differ from plan")

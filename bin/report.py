@@ -75,6 +75,15 @@ class Section:
         return self.header + "\n".join(self.rows) + self.footer
 
 
+def details(name, title, rows, columns=""):
+    return Section(
+        name,
+        f"<details><summary>{title}</summary>\n\n{columns}",
+        rows,
+        "\n\n</details>",
+    )
+
+
 def module_table(results):
     modules = defaultdict(list)
 
@@ -91,21 +100,11 @@ def module_table(results):
 
         rows.append(f"| `{module}` | {passed} / {len(challenges)} | {total} |")
 
-    return Section(
+    return details(
         "modules",
-        "### Solve time by module\n\n"
-        "| Module | Passed | Total time |\n"
-        "| --- | ---: | ---: |\n",
+        "Solve time by module",
         rows,
-    )
-
-
-def details(name, title, rows, columns=""):
-    return Section(
-        name,
-        f"<details><summary>{title}</summary>\n\n{columns}",
-        rows,
-        "\n\n</details>",
+        "| Module | Passed | Total time |\n| --- | ---: | ---: |\n",
     )
 
 
@@ -122,7 +121,7 @@ def challenge_table(results):
 
     return details(
         "challenges",
-        "All challenges",
+        "Solve time by challenge",
         rows,
         "| Challenge | Result | Time |\n| --- | --- | ---: |\n",
     )
@@ -197,7 +196,7 @@ def omission_note(omitted):
             label = name.removesuffix("s") if count == 1 else name
             labels.append(f"{count} {label}")
 
-    return "**Omitted rows** · " + " · ".join(labels)
+    return "**Omitted rows** " + ", ".join(labels)
 
 
 def fit_summary(header, blocks):
@@ -268,7 +267,7 @@ def markdown(
     if totals["flaky"]:
         metrics.append(f"Flaky tests **{totals['flaky']}**")
 
-    header = ["## Solve summary", " &nbsp; ".join(labels), " · ".join(metrics)]
+    header = ["## Solve summary", " &nbsp; ".join(labels), " &nbsp; ".join(metrics)]
 
     if not results:
         header.append("No affected challenges")

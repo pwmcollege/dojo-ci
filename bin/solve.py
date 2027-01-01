@@ -95,11 +95,11 @@ def parse_args():
 
 def select(args, specs, results):
     if args.only:
-        print("Selection · Explicit challenge IDs")
+        print("Explicit challenge selection")
         return args.only
 
     if not args.since:
-        print("Selection · All challenges")
+        print("Full suite")
         return list(specs)
 
     changed = subprocess.check_output(
@@ -111,7 +111,7 @@ def select(args, specs, results):
     write_lines(results / "changed.txt", changed)
 
     selected, reason = affected(args.dojo, specs.values(), changed, str(args.tests_dir))
-    print(f"Selection · {reason or args.since} · Affected {len(selected)}/{len(specs)}")
+    print(f"Affected {len(selected)}/{len(specs)} ({reason or args.since})")
 
     return selected
 
@@ -245,7 +245,7 @@ def main():
             sys.exit(f"Unknown job: {batch}")
 
         if str(args.tests_dir) != data["tests_dir"]:
-            sys.exit(f"Job {batch} · Test directory differs from plan")
+            sys.exit(f"[Job {batch}] Test directory differs from plan")
 
         selected = data["batches"][batch]
         output = directory / f"results-{batch}.json"
