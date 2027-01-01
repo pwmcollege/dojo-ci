@@ -1,0 +1,149 @@
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+
+from images import ensure_image
+from plan import Task, Test
+from report import Result, TestResult
+
+BIN = Path(__file__).resolve().parent
+NO_RETRY = 3
+
+
+def prepare_runtime(tasks):
+    for image in sorted({task.image for task in tasks}):
+        ensure_image(image)
+
+    for task in tasks:
+        if task.privileged:
+            print(f"Runtime check: {task.image}")
+            subprocess.run([BIN / "preflight.sh", task.image], check=True)
+            break
+
+
+def archive_attempt(logs, name, attempt):
+    for suffix in (".log", ".init.log"):
+        path = logs / f"{name}{suffix}"
+
+        if path.exists():
+            path.rename(logs / f"{name}.attempt-{attempt}{suffix}")
+
+
+def read_verdict(key, status):
+    value = status.read_text(errors="replace").strip() if status.exists() else ""
+
+    if value in ("solved", "checked"):
+        return value
+
+    reason = f"invalid verdict {value!r}" if value else "no verdict"
+    print(f"ERROR    {key}  ({reason}, exit 0)", file=sys.stderr)
+
+    return "failed"
+
+
+@dataclass(frozen=True)
+class Runner:
+    dojo: Path
+    results: Path
+    attempts: int
+    timeout: str
+
+    def run_test(self, task: Task, test: Test) -> TestResult:
+        name = task.key.replace("/", "~")
+
+        if len(task.tests) > 1:
+            name += f".{test.path.name}"
+
+        logs = self.results / "logs"
+        log = logs / f"{name}.log"
+        init_log = logs / f"{name}.init.log"
+        status = self.results / "status" / name
+
+        env = {
+            **os.environ,
+            "TEST_TIMEOUT": self.timeout,
+            "INIT_LOG": str(init_log),
+            "VERDICT_FILE": str(status),
+        }
+
+        started = monotonic()
+        verdict = "failed"
+
+        for attempt in range(1, self.attempts + 1):
+            if attempt > 1:
+                archive_attempt(logs, name, attempt - 1)
+
+            status.unlink(missing_ok=True)
+
+            with log.open("w") as output:
+                process = subprocess.run(
+                    [BIN / "boot-and-run.sh", self.dojo, *task.arguments(test)],
+                    env=env,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+
+            if process.returncode == 0:
+                verdict = read_verdict(task.key, status)
+                break
+
+            if process.returncode == NO_RETRY:
+                break
+
+        elapsed = round(monotonic() - started, 2)
+        result = TestResult(test.path.name, verdict, elapsed, attempt)
+
+        if verdict == "failed":
+            print(f"FAILED   {task.key}/{result.name}", file=sys.stderr)
+            print(log.read_text(errors="replace"), end="", file=sys.stderr)
+
+        return result
+
+    def run_one(self, task: Task) -> Result:
+        started = monotonic()
+        tests = tuple(self.run_test(task, test) for test in task.tests)
+        elapsed = int(monotonic() - started)
+
+        verdict = Result.test_verdict(tests)
+        attempts = max(test.attempts for test in tests)
+
+        return Result(task.key, verdict, elapsed, attempts, tests)
+
+    def record(self, result: Result):
+        name = result.key.replace("/", "~")
+
+        (self.results / "status" / name).write_text(f"{result.verdict}\n")
+        (self.results / "time" / name).write_text(f"{result.seconds}\n")
+
+        for test in result.tests:
+            if test.flaky:
+                label = (
+                    result.key
+                    if len(result.tests) == 1
+                    else f"{result.key}/{test.name}"
+                )
+                print(f"FLAKY    {label}  (attempt {test.attempts})")
+
+        if result.passed:
+            print(f"{result.verdict.upper():<9}{result.key}")
+
+    def run(self, tasks, workers):
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = {pool.submit(self.run_one, task): task for task in tasks}
+
+            for future in as_completed(pending):
+                task = pending[future]
+
+                try:
+                    result = future.result()
+                except OSError as error:
+                    print(f"ERROR    {task.key}  ({error})", file=sys.stderr)
+                    result = Result(task.key, "failed")
+
+                self.record(result)
+                yield result

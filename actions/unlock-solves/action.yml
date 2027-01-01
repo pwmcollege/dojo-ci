@@ -1,25 +1,23 @@
 name: Unlock solves
-description: Decrypt a dojo's git-crypt'd solve scripts.
+description: Unlock private tests
 
 inputs:
   key:
-    description: Base64 of the repository's git-crypt symmetric key.
+    description: Base64-encoded git-crypt key
     required: true
 
   allow-locked:
-    description: >-
-      With no key, leave the solves encrypted and carry on instead of failing.
-      For pull requests from forks, which never get the secret.
+    description: Allow locked private tests
     required: false
     default: "false"
 
   path:
-    description: Path to the dojo repository.
+    description: Dojo path
     required: false
     default: .
 
   dojo-ci-path:
-    description: Path to the checked-out dojo-ci repository.
+    description: dojo-ci path
     required: false
     default: .dojo-ci
 
@@ -37,7 +35,7 @@ runs:
         set -euo pipefail
 
         if [ -z "$GIT_CRYPT_KEY" ] && [ "$ALLOW_LOCKED" = "true" ]; then
-          echo "no git-crypt key here; solves stay locked and only public tests run"
+          echo "Private tests skipped (no key)"
           exit 0
         fi
 

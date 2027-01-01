@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Generate a flag the way production does, so nothing passes on flag shape.
-
-Charset is -._0-9A-Za-z, exactly what a student sees. Print it and pipe it;
-never argv, never the environment.
-"""
 
 import secrets
 

@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-"""Tar a challenge directory with symlinks resolved, as pwncollege/dojo does.
-
-A symlink resolving outside the dojo root is an error, as it is in production.
-"""
 
 import pathlib
 import sys

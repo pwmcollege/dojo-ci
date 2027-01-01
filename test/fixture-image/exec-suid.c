@@ -1,16 +1,10 @@
 /*
- * Minimal exec-suid, for the fixture dojo only.
- *
- * Linux hands a script's interpreter the whole shebang remainder as one
- * argument, so argv is:
+ * Fixture interpreter arguments
  *
  *   argv[0] = "/usr/bin/exec-suid"
  *   argv[1] = "-- /usr/bin/python3 -I"     (the rest of the shebang line)
  *   argv[2] = "/challenge/server"          (the script itself)
  *   argv[3..] = the script's own arguments
- *
- * We split argv[1], require the script to be owned by root and carry the setuid
- * bit, then become root and exec the interpreter against it.
  */
 #define _GNU_SOURCE
 #include <stdio.h>

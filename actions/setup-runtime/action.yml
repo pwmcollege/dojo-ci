@@ -1,24 +1,34 @@
-name: Set up dojo runtime
-description: Prepare a runner to boot dojo challenges.
+name: Set up runtime
+description: Python, netfilter and container registries
 
 inputs:
   dojo-ci-path:
-    description: Path to the checked-out dojo-ci repository.
+    description: dojo-ci path
     required: false
     default: .dojo-ci
 
   python-version:
-    description: Python to install for the harness helpers.
+    description: Python version
     required: false
-    default: "3.14"
+    default: "3.x"
 
   dockerhub-username:
-    description: Docker Hub user, to lift the anonymous pull limit.
+    description: Docker Hub username
     required: false
     default: ""
 
   dockerhub-token:
-    description: Docker Hub token.
+    description: Docker Hub token
+    required: false
+    default: ""
+
+  ghcr-username:
+    description: GHCR username
+    required: false
+    default: ""
+
+  ghcr-token:
+    description: GHCR token
     required: false
     default: ""
 
@@ -28,10 +38,11 @@ runs:
     - uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python-version }}
+        check-latest: true
 
-    - name: Install harness dependencies
+    - name: Install dependencies
       shell: bash
-      run: python -m pip install --quiet -r "${{ inputs.dojo-ci-path }}/requirements.txt"
+      run: python -m pip install --upgrade --quiet -r "${{ inputs.dojo-ci-path }}/requirements.txt"
 
     - name: Load legacy netfilter
       shell: bash
@@ -48,3 +59,13 @@ runs:
       run: |
         printf '%s' "$DOCKERHUB_TOKEN" |
           docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+    - name: Sign in to GHCR
+      if: inputs.ghcr-token != ''
+      shell: bash
+      env:
+        GHCR_USERNAME: ${{ inputs.ghcr-username || github.actor }}
+        GHCR_TOKEN: ${{ inputs.ghcr-token }}
+      run: |
+        printf '%s' "$GHCR_TOKEN" |
+          docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin

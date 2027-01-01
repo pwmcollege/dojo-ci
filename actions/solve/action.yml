@@ -1,58 +1,70 @@
-name: Solve a dojo
-description: Boot every affected challenge as production does and run its tests.
+name: Run tests
+description: Dojo test runner
 
 inputs:
   dojo-path:
-    description: Path to the dojo repository.
+    description: Dojo path
     required: false
     default: .
 
   dojo-ci-path:
-    description: Path to the checked-out dojo-ci repository.
+    description: dojo-ci path
     required: false
     default: .dojo-ci
 
   since:
-    description: Git ref; test only the challenges a change since this ref affects.
+    description: Base ref
     required: false
     default: ""
 
   only:
-    description: Space-separated module/challenge list to test instead of selecting.
+    description: Challenge IDs (space-separated)
+    required: false
+    default: ""
+
+  batch:
+    description: Matrix job ID
     required: false
     default: ""
 
   attempts:
-    description: Attempts before a test is called a failure.
+    description: Max attempts
     required: false
-    default: "2"
+    default: "5"
+
+  workers:
+    description: Workers per runner (0 for auto)
+    required: false
+    default: "0"
 
   tests-dir:
-    description: Where private/ and public/ tests live, relative to the dojo.
+    description: Test directory
     required: false
     default: tests
 
   require-solve:
-    description: Fail if a selected challenge has no usable solve.
+    description: Require private tests
     required: false
     default: "false"
 
   test-timeout:
-    description: Seconds one test may run. Tests that drive a browser need more.
+    description: Test timeout (seconds)
     required: false
-    default: "60"
+    default: "600"
 
 runs:
   using: composite
   steps:
-    - name: Run the tests
+    - name: Run tests
       shell: bash
       env:
         DOJO_CI_PATH: ${{ inputs.dojo-ci-path }}
         DOJO_PATH: ${{ inputs.dojo-path }}
         SINCE: ${{ inputs.since }}
         ONLY: ${{ inputs.only }}
+        BATCH: ${{ inputs.batch }}
         ATTEMPTS: ${{ inputs.attempts }}
+        WORKERS: ${{ inputs.workers }}
         TESTS_DIR: ${{ inputs.tests-dir }}
         REQUIRE_SOLVE: ${{ inputs.require-solve }}
         TEST_TIMEOUT: ${{ inputs.test-timeout }}
@@ -60,28 +72,39 @@ runs:
       run: |
         set -euo pipefail
 
-        args=()
-        [ -n "$SINCE" ] && args+=(--since "$SINCE")
+        args=(
+          "$DOJO_PATH"
+          --attempts "$ATTEMPTS"
+          --workers "$WORKERS"
+          --tests-dir "$TESTS_DIR"
+          --timeout "$TEST_TIMEOUT"
+          --results "$RESULTS"
+        )
 
-        # ONLY is a space-separated list, so the split is on purpose.
+        if [ -n "$BATCH" ]; then
+          args+=(--batch "$RUNNER_TEMP/dojo-ci-plan/plan.json" "$BATCH")
+        fi
+
+        if [ -n "$SINCE" ]; then
+          args+=(--since "$SINCE")
+        fi
+
         for target in $ONLY; do
           args+=(--only "$target")
         done
 
-        [ "$REQUIRE_SOLVE" = "true" ] && args+=(--require-solve)
+        if [ "$REQUIRE_SOLVE" = "true" ]; then
+          args+=(--require-solve)
+        fi
 
-        "$DOJO_CI_PATH/bin/solve.sh" "$DOJO_PATH" \
-          --attempts "$ATTEMPTS" \
-          --tests-dir "$TESTS_DIR" \
-          --timeout "$TEST_TIMEOUT" \
-          --results "$RESULTS" \
-          "${args[@]}"
+        "$DOJO_CI_PATH/bin/solve.sh" "${args[@]}"
 
     - name: Upload logs
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: dojo-ci-logs
+        name: dojo-ci-logs${{ inputs.batch && format('-{0}', inputs.batch) || '' }}
+        overwrite: ${{ inputs.batch != '' }}
         path: ${{ runner.temp }}/dojo-ci-results
         if-no-files-found: ignore
         retention-days: 7

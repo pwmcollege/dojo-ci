@@ -4,110 +4,257 @@ on:
   workflow_call:
     inputs:
       dojo-ci-ref:
-        description: Ref of dojo-ci to run. Pin this to the tag you called this workflow at.
+        description: dojo-ci ref
         type: string
-        required: false
-        default: main
 
       runner:
-        description: Runner label. ubuntu-latest moves under you, so this is pinned.
+        description: Runner label
         type: string
-        required: false
-        default: ubuntu-26.04
+        default: ubuntu-latest
 
       mode:
-        description: auto (only what the change affects) or all (every challenge).
+        description: Selection mode (auto or all)
         type: string
-        required: false
         default: auto
 
       tests-dir:
-        description: Where private/ and public/ tests live, relative to the dojo.
+        description: Test directory
         type: string
-        required: false
         default: tests
 
       attempts:
-        description: Attempts before a solve is called a failure.
+        description: Max attempts
         type: string
-        required: false
-        default: "2"
+        default: "5"
+
+      workers:
+        description: Workers per runner (0 for auto)
+        type: number
+        default: 0
 
       require-solve:
-        description: Fail if a selected challenge has no usable solve.
+        description: Require private tests
         type: string
-        required: false
         default: "false"
 
       test-timeout:
-        description: Seconds one test may run. Tests that drive a browser need more.
+        description: Test timeout (seconds)
         type: string
-        required: false
-        default: "60"
+        default: "600"
 
       timeout-minutes:
+        description: Job timeout (minutes)
         type: number
-        required: false
         default: 60
+
+      free-disk-space:
+        description: Remove unused SDKs on GitHub-hosted Linux runners
+        type: boolean
+        default: false
 
     secrets:
       git-crypt-key:
-        description: Base64 of the dojo's git-crypt symmetric key.
+        description: Base64-encoded git-crypt key
         required: false
 
       dockerhub-username:
+        description: Docker Hub username
         required: false
 
       dockerhub-token:
+        description: Docker Hub token
+        required: false
+
+      ghcr-username:
+        description: GHCR username
+        required: false
+
+      ghcr-token:
+        description: GHCR token
         required: false
 
 permissions:
   contents: read
 
 jobs:
-  challenges:
+  plan:
+    name: Plan jobs
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      revision: ${{ steps.ci.outputs.commit }}
+      prefix: ${{ steps.plan.outputs.prefix }}
+
     steps:
-      - name: Check out the dojo
+      - name: Checkout dojo
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check out dojo-ci
+      - name: Checkout dojo-ci
+        id: ci
         uses: actions/checkout@v7
         with:
-          repository: pwmcollege/dojo-ci
-          ref: ${{ inputs.dojo-ci-ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ inputs.dojo-ci-ref || job.workflow_sha }}
           path: .dojo-ci
           persist-credentials: false
 
-      - name: Unlock solves
-        uses: pwmcollege/dojo-ci/actions/unlock-solves@v1
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+          check-latest: true
+
+      - name: Install dependencies
+        run: python -m pip install --quiet --upgrade -r .dojo-ci/requirements.txt
+
+      - name: Resolve base commit
+        id: scope
+        env:
+          MODE: ${{ inputs.mode }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: .dojo-ci/bin/since-ref.sh
+
+      - name: Generate matrix
+        id: plan
+        env:
+          SINCE: ${{ steps.scope.outputs.since }}
+          TESTS_DIR: ${{ inputs.tests-dir }}
+        run: |
+          echo "prefix=dojo-ci-data-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          .dojo-ci/bin/solve.sh . --plan-only \
+            --since "$SINCE" \
+            --tests-dir "$TESTS_DIR" \
+            --results "$RUNNER_TEMP/dojo-ci-plan"
+
+      - name: Upload plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.plan.outputs.prefix }}-plan
+          path: ${{ runner.temp }}/dojo-ci-plan/plan.json
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: ${{ matrix.batch.name }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Checkout dojo
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout dojo-ci
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.plan.outputs.revision }}
+          path: .dojo-ci
+          persist-credentials: false
+
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.plan.outputs.prefix }}-plan
+          path: ${{ runner.temp }}/dojo-ci-plan
+
+      - name: Check disk usage
+        run: df -h
+
+      - name: Free disk space
+        if: inputs.free-disk-space && runner.environment == 'github-hosted' && runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /usr/local/.ghcup
+          df -h
+
+      - name: Unlock private tests
+        uses: ./.dojo-ci/actions/unlock-solves
         with:
           key: ${{ secrets.git-crypt-key }}
-
           allow-locked: ${{ github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name }}
 
-      - uses: pwmcollege/dojo-ci/actions/setup-runtime@v1
+      - name: Set up runtime
+        uses: ./.dojo-ci/actions/setup-runtime
         with:
           dockerhub-username: ${{ secrets.dockerhub-username }}
           dockerhub-token: ${{ secrets.dockerhub-token }}
+          ghcr-username: ${{ secrets.ghcr-username }}
+          ghcr-token: ${{ secrets.ghcr-token }}
 
-      - name: Work out what changed
-        id: scope
-        shell: bash
-        env:
-          MODE: ${{ inputs.mode }}
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE: ${{ github.event.before }}
-        run: .dojo-ci/bin/since-ref.sh
-
-      - uses: pwmcollege/dojo-ci/actions/solve@v1
+      - name: Run tests
+        uses: ./.dojo-ci/actions/solve
         with:
-          since: ${{ steps.scope.outputs.since }}
+          batch: ${{ matrix.batch.id }}
           tests-dir: ${{ inputs.tests-dir }}
           attempts: ${{ inputs.attempts }}
+          workers: ${{ inputs.workers }}
           require-solve: ${{ inputs.require-solve }}
           test-timeout: ${{ inputs.test-timeout }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.plan.outputs.prefix }}-${{ matrix.batch.id }}
+          path: ${{ runner.temp }}/dojo-ci-results/results-${{ matrix.batch.id }}.json
+          if-no-files-found: warn
+          retention-days: 7
+          overwrite: true
+
+      - name: Report disk usage
+        if: always()
+        run: |
+          df -h
+          docker system df -v
+
+  challenges:
+    needs: [plan, test]
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+
+    steps:
+      - name: Check plan
+        if: needs.plan.result != 'success'
+        run: |
+          echo '## Solve summary' >> "$GITHUB_STEP_SUMMARY"
+          echo '🔴 Planning failed' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Checkout dojo-ci
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.plan.outputs.revision }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+          check-latest: true
+
+      - name: Download results
+        id: download
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ needs.plan.outputs.prefix }}-*
+          path: ${{ runner.temp }}/dojo-ci-summary
+          merge-multiple: true
+
+      - name: Publish summary
+        if: ${{ !cancelled() && needs.plan.result == 'success' && steps.download.outcome != 'skipped' }}
+        env:
+          STATUS: ${{ needs.test.result }}
+        run: python bin/matrix.py "$RUNNER_TEMP/dojo-ci-summary" "$STATUS"

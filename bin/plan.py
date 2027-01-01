@@ -1,50 +1,147 @@
 #!/usr/bin/env python3
-"""Turn a selection into one tab-separated work item per challenge.
 
-  plan.py <specs.jsonl> <selected.txt> <dojo-dir> <tests-dir>
-
-Each line is: module, challenge, image, privileged, solve path, public test path.
-"""
+from __future__ import annotations
 
 import json
-import pathlib
 import sys
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 
-specs = {}
 
-for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
-    if not line.strip():
-        continue
+@dataclass(frozen=True)
+class Test:
+    path: Path
+    private: bool
 
-    spec = json.loads(line)
-    specs[f"{spec['module']}/{spec['challenge']}"] = spec
+    @property
+    def locked(self):
+        with self.path.open("rb") as stream:
+            return stream.read(9) == b"\x00GITCRYPT"
 
-selected = pathlib.Path(sys.argv[2]).read_text().split()
-dojo_dir = pathlib.Path(sys.argv[3])
-tests_dir = pathlib.Path(sys.argv[4])
 
-if not tests_dir.is_absolute():
-    tests_dir = dojo_dir / tests_dir
+@dataclass(frozen=True)
+class Task:
+    key: str
+    image: str
+    privileged: bool
+    tests: tuple[Test, ...]
 
-for key in selected:
-    spec = specs.get(key)
+    def arguments(self, test):
+        module, challenge = self.key.split("/", 1)
 
-    if spec is None:
-        sys.exit(f"selected a challenge the dojo does not define: {key}")
-
-    leaf = pathlib.Path(spec["module"], spec["challenge"])
-    solve = tests_dir / "private" / leaf / "solve"
-    public = tests_dir / "public" / leaf / "test"
-
-    print(
-        "\t".join(
-            [
-                spec["module"],
-                spec["challenge"],
-                spec["image"],
-                "true" if spec["privileged"] else "false",
-                str(solve),
-                str(public),
-            ]
+        return (
+            module,
+            challenge,
+            self.image,
+            str(self.privileged).lower(),
+            str(test.path) if test.private else "-",
+            "-" if test.private else str(test.path),
         )
-    )
+
+
+def discover_tests(root, key):
+    for kind, name in (("public", "test"), ("private", "solve")):
+        directory = root / kind / key
+        paths = [directory / name, *sorted(directory.glob(f"{name}_*"))]
+
+        for path in paths:
+            if path.is_file() or path.is_symlink():
+                yield Test(path, private=kind == "private")
+
+
+def selected_tasks(specs, selected, tests):
+    for key in selected:
+        if key not in specs:
+            sys.exit(f"Unknown challenge: {key}")
+
+        spec = specs[key]
+
+        yield Task(
+            key,
+            spec["image"],
+            spec["privileged"],
+            tuple(discover_tests(tests, key)),
+        )
+
+
+def write_lines(path, lines):
+    with path.open("w") as stream:
+        for line in lines:
+            print(line, file=stream)
+
+
+def plan_rows(tasks):
+    for task in tasks:
+        for test in task.tests:
+            yield "\t".join(task.arguments(test))
+
+
+@dataclass
+class Plan:
+    runnable: list[Task] = field(default_factory=list)
+    locked: list[str] = field(default_factory=list)
+    untested: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    bad_public: list[str] = field(default_factory=list)
+
+    def add(self, task):
+        ready = []
+
+        for test in task.tests:
+            if test.locked:
+                target = self.locked if test.private else self.bad_public
+                target.append(f"{task.key}/{test.path.name}")
+            else:
+                ready.append(test)
+
+        if not any(test.private for test in ready):
+            self.missing.append(task.key)
+
+        if ready:
+            self.runnable.append(replace(task, tests=tuple(ready)))
+        else:
+            self.untested.append(task.key)
+
+    def save(self, results):
+        write_lines(results / "locked-solves.txt", self.locked)
+        write_lines(results / "untested.txt", self.untested)
+        write_lines(results / "no-solve.txt", self.missing)
+        write_lines(results / "unusable-public-tests.txt", self.bad_public)
+        write_lines(results / "plan.tsv", plan_rows(self.runnable))
+
+    def check(self, require_solve):
+        if self.bad_public:
+            sys.exit("Locked public tests:\n  " + "\n  ".join(self.bad_public))
+
+        if self.locked:
+            print(f"Locked private tests: {len(self.locked)}")
+            print("  " + "\n  ".join(self.locked))
+
+        if self.untested:
+            print(f"Untested: {len(self.untested)}")
+            print("  " + "\n  ".join(self.untested))
+
+        if require_solve and self.missing:
+            sys.exit(
+                f"Missing private tests: {len(self.missing)}\n  "
+                + "\n  ".join(self.missing)
+            )
+
+
+def main():
+    specs_file, selected_file, dojo, tests = map(Path, sys.argv[1:])
+    specs = {}
+
+    for line in specs_file.read_text().splitlines():
+        if line.strip():
+            spec = json.loads(line)
+            specs[f"{spec['module']}/{spec['challenge']}"] = spec
+
+    selected = selected_file.read_text().split()
+
+    for row in plan_rows(selected_tasks(specs, selected, dojo / tests)):
+        print(row)
+
+
+if __name__ == "__main__":
+    main()

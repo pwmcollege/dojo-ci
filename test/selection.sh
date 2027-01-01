@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Check that a changed path selects the right challenges. Prints only mismatches.
 
 set -uo pipefail
 
@@ -41,18 +40,17 @@ check "tests/private/isolated/netns-guard/solve" \
 check "tests/public/isolated/netns-guard/test" \
       "isolated/netns-guard "
 
-# plain-server owns the file; shared-server reaches it by symlink.
+# Shared test target
 check "tests/public/basics/plain-server/test" \
       "basics/plain-server basics/shared-server "
 
 check "tests/private/basics/plain-server/solve" \
       "basics/plain-server basics/shared-server "
 
-# Editing the symlink itself only changes what shared-server runs.
+# Symlink change
 check "tests/public/basics/shared-server/test" \
       "basics/shared-server "
 
-# A test tree path that names no challenge selects nothing rather than everything.
 check "tests/public/README.md" ""
 
 check "README.md" ""

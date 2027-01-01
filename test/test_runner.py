@@ -1,0 +1,393 @@
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+
+        self.root = Path(temp.name)
+        self.bin = self.root / "bin"
+        self.results = self.root / "results"
+        self.summary = self.root / "summary.md"
+
+        shutil.copytree(REPO / "bin", self.bin)
+        self.script("docker", "exit 0")
+
+        self.dojo = self.root / "example dojo"
+        self.dojo.mkdir()
+
+        (self.dojo / "dojo.yml").write_text(
+            "modules:\n- id: demo\n  challenges: [{id: one}, {id: two}]\n"
+        )
+
+        self.public = self.dojo / "tests/public/demo/one/test"
+        self.public.parent.mkdir(parents=True)
+        self.public.touch()
+
+    def script(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+        path.chmod(0o755)
+
+    def run_command(self, command, expected=0, **env):
+        result = subprocess.run(
+            command,
+            env={
+                **os.environ,
+                "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                "GITHUB_STEP_SUMMARY": str(self.summary),
+                **env,
+            },
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, expected, output)
+
+        return output
+
+    def run_suite(self, *args, expected=0):
+        command = [self.bin / "solve.sh", self.dojo, "--results", self.results, *args]
+
+        return self.run_command(command, expected)
+
+    def run_action(self, expected=0, **overrides):
+        action = yaml.safe_load((REPO / "actions/solve/action.yml").read_text())
+        script = action["runs"]["steps"][0]["run"]
+
+        defaults = {
+            name.upper().replace("-", "_"): item["default"]
+            for name, item in action["inputs"].items()
+        }
+        defaults["DOJO_CI_PATH"] = str(self.root)
+        defaults["DOJO_PATH"] = str(self.dojo)
+        defaults.update(overrides)
+
+        return self.run_command(
+            ["bash", "-c", script], expected, RESULTS=str(self.results), **defaults
+        )
+
+    def test_workflow_retry_and_timeout_inputs(self):
+        path = REPO / ".github/workflows/solve.yml"
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        inputs = workflow["on"]["workflow_call"]["inputs"]
+        steps = workflow["jobs"]["test"]["steps"]
+        run = next(
+            step for step in steps if step.get("uses") == "./.dojo-ci/actions/solve"
+        )
+
+        self.assertEqual(inputs["attempts"]["default"], "5")
+        self.assertEqual(inputs["test-timeout"]["default"], "600")
+        self.assertEqual(run["with"]["attempts"], "${{ inputs.attempts }}")
+        self.assertEqual(run["with"]["test-timeout"], "${{ inputs.test-timeout }}")
+
+    def test_action_with_default_options(self):
+        self.script(
+            "boot-and-run.sh",
+            """
+            test "$TEST_TIMEOUT" = 600
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        output = self.run_action()
+
+        self.assertIn("Max attempts: 5", output)
+        self.assertIn("0 solved, 1 checked", output)
+
+    def test_cli_retry_and_timeout_defaults(self):
+        self.script("boot-and-run.sh", 'echo "$TEST_TIMEOUT" >> "$1/timeouts"\nexit 1')
+
+        self.run_suite(expected=1)
+
+        self.assertEqual((self.dojo / "timeouts").read_text().splitlines(), ["600"] * 5)
+
+    def test_action_retry_and_timeout_overrides(self):
+        self.script("boot-and-run.sh", 'echo "$TEST_TIMEOUT" >> "$1/timeouts"\nexit 1')
+
+        self.run_action(expected=1, ATTEMPTS="3", TEST_TIMEOUT="120")
+
+        self.assertEqual((self.dojo / "timeouts").read_text().splitlines(), ["120"] * 3)
+
+    def test_worker_override(self):
+        self.script("boot-and-run.sh", 'echo checked > "$VERDICT_FILE"')
+
+        self.assertIn("Max workers: 2", self.run_action(WORKERS="2"))
+        self.assertIn("Max workers: 1", self.run_suite("--workers", "1"))
+        self.assertIn(
+            "Invalid worker count", self.run_suite("--workers", "-1", expected=2)
+        )
+
+    def test_ghcr_login(self):
+        action = yaml.safe_load((REPO / "actions/setup-runtime/action.yml").read_text())
+        step = next(
+            s for s in action["runs"]["steps"] if s.get("name") == "Sign in to GHCR"
+        )
+        self.assertEqual(step["if"], "inputs.ghcr-token != ''")
+
+        self.script(
+            "docker",
+            """
+            test "$*" = "login ghcr.io -u example --password-stdin"
+            test "$(cat)" = "fixture-token"
+            """,
+        )
+
+        self.run_command(
+            ["bash", "-c", step["run"]],
+            GHCR_USERNAME="example",
+            GHCR_TOKEN="fixture-token",
+        )
+
+    def test_named_tests_retry_independently(self):
+        (self.public.parent / "test_startup").touch()
+        private = self.dojo / "tests/private/demo/one"
+        private.mkdir(parents=True)
+        (private / "solve").touch()
+        (private / "solve_alternate").touch()
+
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ "$6" = - ]; then
+                echo "${7##*/}" >> "$1/calls"
+
+                if [ "${7##*/}" = test_startup ] && [ ! -e "$1/retried" ]; then
+                    touch "$1/retried"
+                    echo "first failure"
+                    exit 1
+                fi
+
+                echo checked > "$VERDICT_FILE"
+            else
+                test "$7" = -
+                echo "${6##*/}" >> "$1/calls"
+                echo solved > "$VERDICT_FILE"
+            fi
+            """,
+        )
+
+        self.run_suite("--only", "demo/one", "--require-solve")
+
+        self.assertEqual(
+            (self.dojo / "calls").read_text().splitlines(),
+            ["test", "test_startup", "test_startup", "solve", "solve_alternate"],
+        )
+
+        summary = self.summary.read_text()
+        self.assertIn("🟢 Solved **1**", summary)
+        self.assertIn("Flaky tests **1**", summary)
+        self.assertIn("Tests (4)", summary)
+        self.assertIn("| `test_startup` | 🟡 Checked (flaky) | 2 |", summary)
+        self.assertEqual(len((self.results / "tests.tsv").read_text().splitlines()), 4)
+
+        log = self.results / "logs/demo~one.test_startup.attempt-1.log"
+        self.assertEqual(log.read_text(), "first failure\n")
+
+    def test_one_failed_test_fails_the_challenge(self):
+        (self.public.parent / "test_broken").touch()
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ "${7##*/}" = test_broken ]; then
+                exit 1
+            fi
+
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        self.run_suite("--only", "demo/one", "--attempts", "2", expected=1)
+
+        summary = self.summary.read_text()
+        self.assertIn("🔴 Failed **1**", summary)
+        self.assertIn("| `test_broken` | 🔴 Failed | 2 |", summary)
+        self.assertIn("| `test` | 🟡 Checked | 1 |", summary)
+        self.assertNotIn("Flaky tests", summary)
+
+    def test_named_test_symlink_selects_all_dependents(self):
+        shared = self.dojo / "common"
+        shared.touch()
+        second = self.dojo / "tests/public/demo/two"
+        second.mkdir(parents=True)
+
+        for directory in (self.public.parent, second):
+            (directory / "test_shared").symlink_to(shared)
+
+        self.script("git", "echo common")
+        self.script("boot-and-run.sh", 'echo checked > "$VERDICT_FILE"')
+        self.run_suite("--since", "HEAD")
+
+        self.assertEqual(
+            (self.results / "selected.txt").read_text(), "demo/one\ndemo/two\n"
+        )
+
+    def test_verdict_is_independent_of_log_text(self):
+        self.script(
+            "boot-and-run.sh",
+            """
+            echo "SOLVED   misleading output"
+            echo "CHECKED demo/one"
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        output = self.run_suite()
+        summary = self.summary.read_text()
+
+        self.assertIn("0 solved, 1 checked, 0 failed, 1 untested", output)
+        self.assertIn("| `demo/one` | 🟡 Checked", summary)
+        self.assertIn("| `demo/two` | ⚪ No test | n/a |", summary)
+
+    def test_matrix_worker_only_writes_its_own_results(self):
+        self.run_suite("--plan-only", "--only", "demo/one")
+        plan = self.results / "plan.json"
+
+        self.script("boot-and-run.sh", 'echo checked > "$VERDICT_FILE"')
+
+        self.run_suite("--batch", str(plan), "1")
+
+        self.assertFalse(self.summary.exists())
+        self.assertTrue((self.results / "results-1.json").is_file())
+        self.assertEqual((self.results / "selected.txt").read_text(), "demo/one\n")
+
+    def test_missing_verdict_fails_even_with_a_passing_log(self):
+        self.script("boot-and-run.sh", 'echo "CHECKED  demo/one"')
+
+        output = self.run_suite(expected=1)
+
+        self.assertIn("no verdict", output)
+        self.assertIn("🔴 Failed **1**", self.summary.read_text())
+
+    def test_retry_keeps_both_logs(self):
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ ! -f "$1/first" ]; then
+                touch "$1/first"
+                echo "startup one" > "$INIT_LOG"
+                echo "failed one"
+                exit 1
+            fi
+
+            echo "startup two" > "$INIT_LOG"
+            echo "CHECKED  demo/one"
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        output = self.run_suite("--only", "demo/one")
+        logs = self.results / "logs"
+
+        self.assertIn("FLAKY    demo/one  (attempt 2)", output)
+        self.assertIn("attempt 2", self.summary.read_text())
+
+        self.assertEqual((logs / "demo~one.log").read_text(), "CHECKED  demo/one\n")
+        self.assertEqual((logs / "demo~one.init.log").read_text(), "startup two\n")
+
+        self.assertEqual((logs / "demo~one.attempt-1.log").read_text(), "failed one\n")
+        self.assertEqual(
+            (logs / "demo~one.attempt-1.init.log").read_text(), "startup one\n"
+        )
+
+    def test_retries_cannot_reuse_a_previous_verdict(self):
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ ! -f "$1/first" ]; then
+                touch "$1/first"
+                echo checked > "$VERDICT_FILE"
+                exit 1
+            fi
+            """,
+        )
+
+        output = self.run_suite(expected=1)
+
+        self.assertIn("no verdict", output)
+        self.assertIn("0 solved, 0 checked, 1 failed", output)
+
+    def test_non_retryable_failure_runs_once(self):
+        self.script("boot-and-run.sh", 'echo called >> "$1/calls"\nexit 3')
+
+        self.run_suite("--attempts", "3", expected=1)
+
+        self.assertEqual((self.dojo / "calls").read_text(), "called\n")
+
+    def test_mixed_results_count_every_challenge(self):
+        second = self.dojo / "tests/public/demo/two/test"
+        second.parent.mkdir(parents=True)
+        second.touch()
+
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ "$3" = one ]; then
+                echo "first test failed"
+                exit 1
+            fi
+
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        output = self.run_suite("--attempts", "1", expected=1)
+        summary = self.summary.read_text()
+
+        self.assertIn("0 solved, 1 checked, 1 failed, 0 untested", output)
+        self.assertIn("| `demo` | 1 / 2 |", summary)
+        self.assertIn("**Failed**\n\n- `demo/one`", summary)
+        self.assertIn("| `demo/two` | 🟡 Checked", summary)
+
+    def test_changed_test_under_a_custom_root(self):
+        tests = self.dojo / ".github/tests"
+        tests.parent.mkdir()
+        (self.dojo / "tests").rename(tests)
+
+        self.script("git", "echo .github/tests/public/demo/one/test")
+        self.script(
+            "boot-and-run.sh",
+            """
+            test "$7" = "$1/.github/tests/public/demo/one/test"
+            test "$TEST_TIMEOUT" = 75
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        self.run_suite(
+            "--since", "HEAD", "--tests-dir", ".github/tests", "--timeout", "75"
+        )
+
+        self.assertEqual((self.results / "selected.txt").read_text(), "demo/one\n")
+
+    def test_nothing_runnable_still_reports_coverage(self):
+        self.public.unlink()
+
+        self.run_suite()
+
+        self.assertIn("⚪ No test **2**", self.summary.read_text())
+        self.assertIn("Tested **0/2**", self.summary.read_text())
+
+    def test_no_changes_skips_the_worker(self):
+        self.script("git", "echo README.md")
+        self.script("boot-and-run.sh", "exit 1")
+
+        self.assertIn("No affected challenges", self.run_suite("--since", "HEAD"))
+        self.assertEqual((self.results / "selected.txt").read_text(), "")
+
+    def test_unknown_target_is_an_error(self):
+        output = self.run_suite("--only", "demo/unknown", expected=1)
+
+        self.assertIn("Unknown challenge: demo/unknown", output)

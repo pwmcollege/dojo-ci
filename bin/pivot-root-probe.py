@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Pivot into a new root the way command-injection-sandbox does.
-
-Seccomp or AppArmor refuses the syscall, so running it is the whole check.
-Run it under `unshare -m` so the mount it makes stays in its own namespace.
-"""
 
 import ctypes
 import ctypes.util

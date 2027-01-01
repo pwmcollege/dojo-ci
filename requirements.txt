@@ -1,2 +1,3 @@
 pyyaml
 itsdangerous
+pydantic>=2
