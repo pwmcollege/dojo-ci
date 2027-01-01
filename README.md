@@ -1,11 +1,16 @@
 # dojo-ci
 
-Reusable GitHub Actions workflow for pwn.college dojos.
+Test [pwn.college](https://pwn.college) dojos with a reusable GitHub Actions
+workflow. It runs affected challenges in parallel and publishes one summary
+across all test jobs.
 
 ## Usage
 
+[Set up git-crypt](docs/consumer-setup.md#private-tests) and add the
+[`GIT_CRYPT_KEY` repository secret](docs/consumer-setup.md#repository-secret).
+Create `.github/workflows/solve.yml` in the dojo repository.
+
 ```yaml
-# .github/workflows/solve.yml
 name: solve
 
 on:
@@ -24,205 +29,199 @@ jobs:
       git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
 
-The required check is `solve / challenges`.
+Use `solve / challenges` as the required status check. Individual test job
+names vary by image and batch.
 
-### Test layout
+By default, pull requests compare against the base commit and pushes compare
+against the previous branch tip. Without a comparison commit, the workflow
+runs the full suite. See [challenge selection](docs/consumer-setup.md#selection)
+and [manual and scheduled runs](docs/consumer-setup.md#manual-and-scheduled-runs).
 
-| Path | Pass condition |
-| --- | --- |
-| `tests/private/<module>/<challenge>/solve` or `solve_*` | Flag in output |
-| `tests/public/<module>/<challenge>/test` or `test_*` | Exit 0, no flag in output |
+### Test discovery
 
-Each test runs in a fresh container as UID 1000 in `/home/hacker`.
-Tests require a shebang. Within each challenge, public tests run first,
-then private tests. Fork pull requests run public tests only.
-
-[Consumer setup](docs/consumer-setup.md) covers git-crypt and workflow configuration.
-
-## Execution
-
-| Job | Scope | Output |
+| Directory | Filenames | Pass condition |
 | --- | --- | --- |
-| Plan jobs | Manifest validation and change selection | Matrix and `plan.json` |
-| Test | One job per module and image pair | JSON results and logs |
-| challenges | All selected jobs | One summary and final status |
+| `tests/public/<module>/<challenge>/` | `test`, `test_*` | Exit code 0 and no flag in the output |
+| `tests/private/<module>/<challenge>/` | `solve`, `solve_*` | Flag in the output |
 
-Each test job pulls at most one challenge image. An image override creates
-a separate job within the module. Automatic concurrency uses four workers
-per available CPU, up to 16. The `workers` input overrides this count.
+Each script must start with a shebang. The runner executes public tests
+before private tests and retries only failed scripts. Each attempt runs
+in a fresh container as UID 1000 in `/home/hacker`.
 
-Planning validates module and challenge IDs, duplicate entries, nested
-manifest IDs and runtime field types. Inline entries override nested files.
-Challenge settings take precedence over module and dojo defaults.
+Pull requests from forks skip encrypted tests when the key is unavailable.
 
-An empty selection skips the matrix. A job failure or missing report fails
-the final check. Other jobs continue.
+## Examples
+
+Add `with` or update `secrets` under `jobs.solve` in the [workflow above](#usage).
+
+### Run specific challenges
+
+```yaml
+with:
+  only: |
+    basics/plain-server
+    basics/shared-server
+```
+
+### Run the full suite and require private tests
+
+```yaml
+with:
+  mode: all
+  require-solve: "true"
+```
+
+### Limit concurrent jobs
+
+```yaml
+with:
+  target-jobs: 20
+  max-parallel: 8
+  workers: 4
+```
+
+With 20 test jobs and eight runners available, eight jobs start and 12
+queue. Each runner tests up to four challenges at a time.
+
+Each job uses one image. Challenges from different modules can share a job,
+and a single image can span several jobs. By default, the planner targets
+32 test scripts per job and keeps each challenge on one runner.
+See [runner allocation](docs/consumer-setup.md#runner-allocation).
+
+### Pull a private image from GitHub Container Registry
+
+```yaml
+secrets:
+  git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+  ghcr-username: ${{ secrets.GHCR_USERNAME }}
+  ghcr-token: ${{ secrets.GHCR_TOKEN }}
+```
+
+Public GHCR images support anonymous pulls.
 
 ## Inputs
 
-| Input | Default | Description |
-| --- | --- | --- |
-| `dojo-ci-ref` | Workflow commit | Actions and scripts revision |
-| `runner` | `ubuntu-latest` | Runner label |
-| `mode` | `auto` | Affected challenges (`auto`) or full suite (`all`) |
-| `tests-dir` | `tests` | Test directory |
-| `attempts` | `5` | Max attempts per test |
-| `workers` | `0` | Concurrent challenges per runner (0 for auto) |
-| `require-solve` | `false` | Require private tests |
-| `test-timeout` | `600` | Timeout per test (seconds) |
-| `timeout-minutes` | `60` | Job timeout (minutes) |
-| `free-disk-space` | `false` | Remove unused SDKs on GitHub-hosted Linux runners |
+### Challenge selection
 
-## Disk usage
+| Input | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | string | `auto` | `auto` selects affected challenges. `all` runs the full suite |
+| `base-ref` | string | Event base | Comparison ref for `auto` |
+| `only` | string | Empty | Whitespace-separated `module/challenge` IDs. Overrides `mode` and `base-ref` |
+| `tests-dir` | string | `tests` | Root directory for public and private tests |
+| `require-solve` | string | `"false"` | Require a runnable private test for every selected challenge |
 
-Each test job logs filesystem usage before setup and at exit, plus final Docker usage.
-The summary job downloads only the plan and JSON results.
+### Parallelism
 
-`free-disk-space: true` removes the Android, .NET and GHCup directories
-on disposable GitHub-hosted Linux test runners. Self-hosted runners and
-local runs skip cleanup. Docker images and volumes remain intact.
+| Input | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max-parallel` | number | `0` | Concurrent test jobs. `0` allows up to eight |
+| `target-jobs` | number | `0` | Target number of test jobs across all images |
+| `challenges-per-job` | number | `0` | Target number of challenges per job |
+| `isolate` | string | Empty | Dedicated jobs for selected challenges. Accepts whitespace-separated `module/challenge` IDs |
+| `workers` | number | `0` | Concurrent challenges per runner. `0` uses four per CPU, up to 16 |
 
-Before each uncached pull on local Linux engines, the runner compares the
-Linux/amd64 registry size with free space on the Docker or containerd
-filesystem after setup. An oversized image fails the job before the pull.
-The summary includes the image, registry size and available space.
+`target-jobs` and `challenges-per-job` are mutually exclusive. Leave both at
+`0` for automatic sizing.
 
-Registry layer sizes usually reflect compressed downloads. Extraction and
-container writes need additional space. Shared layers can reduce downloads.
-If metadata or local disk usage is unavailable, the runner logs the reason
-and proceeds with Docker's normal pull.
+### Runtime
+
+| Input | Type | Default | Description |
+| --- | --- | --- | --- |
+| `runner` | string | `ubuntu-latest` | Runner label for all jobs |
+| `python-version` | string | `3.x` | Python version for all jobs |
+| `dojo-ci-ref` | string | Workflow commit | Git ref for dojo-ci actions and scripts |
+| `attempts` | string | `"5"` | Maximum attempts per test |
+| `init-timeout` | string | `"30"` | Initialization timeout in seconds |
+| `test-timeout` | string | `"600"` | Test timeout in seconds per attempt |
+| `timeout-minutes` | number | `60` | Job timeout in minutes. `0` enables [per-job estimates](docs/consumer-setup.md#timeout-estimates) |
+
+### Images and disk space
+
+| Input | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pull-policy` | string | `missing` | `missing` reuses local images. `always` pulls on every job |
+| `disk-cleanup` | string | Inherits `free-disk-space` | Remove unused SDKs on GitHub-hosted Linux runners. Accepts `auto`, `always`, `never` |
+| `free-disk-space` | boolean | `false` | Remove unused SDKs before each test job when `disk-cleanup` is unset |
+| `disk-reserve-gib` | number | `0` | Additional free space required for container writes in GiB |
+
+With `disk-cleanup: auto`, the runner removes unused SDKs only if the estimated
+download plus the reserve exceeds available space. If space is still short,
+the job fails before the pull. Extraction can require more space than the
+download. See [storage and registries](docs/consumer-setup.md#storage-and-registries).
+
+### Reporting
+
+| Input | Type | Default | Description |
+| --- | --- | --- | --- |
+| `summary-mode` | string | `auto` | `auto` includes as much detail as fits. `compact` shows totals, errors, failures and module timing |
+| `retention-days` | number | `7` | Artifact retention in days |
 
 ## Secrets
 
 | Secret | Description |
 | --- | --- |
-| `git-crypt-key` | Base64-encoded git-crypt key |
+| `git-crypt-key` | Base64-encoded git-crypt key. Required when challenges are selected, except on fork pull requests |
 | `dockerhub-username` | Docker Hub username |
-| `dockerhub-token` | Docker Hub token |
-| `ghcr-username` | GHCR username (default `github.actor`) |
-| `ghcr-token` | GHCR token |
+| `dockerhub-token` | Docker Hub access token |
+| `ghcr-username` | GitHub Container Registry username. Defaults to `github.actor` |
+| `ghcr-token` | GitHub token with read access to the package |
 
-## Examples
+## Outputs
 
-### Worker, retry and timeout overrides
+The `totals` output is a JSON string. A job with `needs: solve` can read the
+pass count with `${{ fromJSON(needs.solve.outputs.totals).passed }}`.
 
-```yaml
-jobs:
-  solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
-    with:
-      workers: 4
-      attempts: "3"
-      test-timeout: "120"
-      timeout-minutes: 90
-    secrets:
-      git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-```
-
-Only failed tests retry. The job timeout covers setup, all attempts and
-artifact uploads.
-
-### GitHub Container Registry
-
-Public images such as `ghcr.io/owner/image:tag` require no login.
-For a private image, pass the package account and token to the caller.
-
-```yaml
-jobs:
-  solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
-    secrets:
-      git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-      ghcr-username: ${{ secrets.GHCR_USERNAME }}
-      ghcr-token: ${{ secrets.GHCR_TOKEN }}
-```
-
-### Custom test directory
-
-```yaml
-jobs:
-  solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
-    with:
-      tests-dir: .github/tests
-    secrets:
-      git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-```
-
-### Full suite
-
-```yaml
-jobs:
-  solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
-    with:
-      mode: all
-      require-solve: "true"
-      free-disk-space: true
-    secrets:
-      git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-```
-
-## Results
-
-| Status | Meaning |
+| Fields | Count |
 | --- | --- |
-| 🟢 Solved | All tests passed, including a private test |
-| 🟡 Checked | All public tests passed, no runnable private test |
+| `selected`, `tested`, `passed`, `failed`, `untested`, `missing` | Challenges |
+| `flaky` | Tests that passed after a retry |
+| `images` | Distinct image references with runnable tests |
+| `jobs` | Planned test jobs |
+
+## Job summary
+
+| Result | Meaning |
+| --- | --- |
+| 🟢 Solved | All tests passed, including at least one private test |
+| 🟡 Checked | All public tests passed and no private test ran |
 | 🔴 Failed | At least one test failed |
-| ⚪ No test | No runnable test |
-| 🟠 No result | Runtime setup failed or job report missing or invalid |
+| ⚪ No test | No runnable tests |
+| 🟠 No result | Setup failed or the job report was missing, incomplete or invalid |
 
-Module times sum individual challenge durations. Elapsed time spans the
-first test start through the last completion. **All challenges** lists
-the slowest challenges first. **Tests** includes per-test timing, attempts
-and flaky results.
+A failed job or a missing result fails the check. Other jobs continue.
+[Rerunning failed jobs](docs/consumer-setup.md#results-and-reruns) preserves
+successful results from the same plan.
 
-Each `dojo-ci-logs-<job>` artifact includes `summary.tsv`, `tests.tsv`,
-the job plan and attempt logs. The standalone action uses `dojo-ci-logs`.
-Single-test challenges retain the original log names.
-
-| Attempt | Test log | Startup log |
-| --- | --- | --- |
-| Final | `basics~one.log` | `basics~one.init.log` |
-| First (retried) | `basics~one.attempt-1.log` | `basics~one.attempt-1.init.log` |
-| Multiple tests | `basics~one.test_startup.log` | `basics~one.test_startup.init.log` |
-
-## Actions
-
-| Action | Description |
+| Artifact | Contents |
 | --- | --- |
-| `actions/setup-runtime` | Python, netfilter, optional Docker Hub and GHCR login |
-| `actions/unlock-solves` | git-crypt unlock |
-| `actions/solve` | Test execution and log upload |
-
-## Requirements
-
-- Docker with `linux/amd64` support
-- Container limits of 4 CPUs and 4 GiB RAM per challenge
-- Privileged challenges require host `ip_tables` and unconfined AppArmor and seccomp
+| `dojo-ci-summary` | Combined `summary.json`, `summary.tsv` and `tests.tsv` |
+| `dojo-ci-logs-<job>` | Job plan, test results and logs for each attempt |
 
 ## Local use
 
+Run the CLI from a checkout of `dojo-ci`. `--plan-only` writes `plan.json`
+without starting Docker. Test execution requires Docker with `linux/amd64`
+support.
+
 ```bash
-python -m pip install --upgrade -r requirements.txt
-./bin/solve.sh /path/to/dojo --since origin/main
-./bin/solve.sh /path/to/dojo --workers 4 --attempts 3 --timeout 120
+python3 -m pip install --upgrade -r requirements.txt
+
+./bin/solve.sh /path/to/dojo --plan-only --since origin/main
+./bin/solve.sh /path/to/dojo --only basics/plain-server
 ```
 
-Local runs use one Docker host. The default output path is
-`<dojo>/../dojo-ci-results`.
+Each container has a limit of 4 CPUs and 4 GiB of memory. Privileged
+challenges require host `ip_tables` and unconfined AppArmor and seccomp.
+
+Results default to `<dojo>/../dojo-ci-results`. Use `--results` to change
+the directory or `./bin/solve.sh --help` to list all options.
 
 ### Local checks
 
-Repository tests and lint run locally only.
-
 ```bash
-python -m unittest discover -s test -v
+python3 -m unittest discover -s test -v
 ./test/selection.sh
-ruff check bin test
-ruff format --check bin test
-shellcheck bin/*.sh test/*.sh
 ```
 
 ### Docker fixture

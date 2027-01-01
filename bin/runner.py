@@ -14,15 +14,37 @@ BIN = Path(__file__).resolve().parent
 NO_RETRY = 3
 
 
-def prepare_runtime(tasks):
-    for image in sorted({task.image for task in tasks}):
-        ensure_image(image)
+def worker_count(requested):
+    if requested:
+        return requested
 
-    for task in tasks:
-        if task.privileged:
-            print(f"Runtime check: {task.image}")
-            subprocess.run([BIN / "preflight.sh", task.image], check=True)
-            break
+    cores = (
+        os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()
+    )
+
+    return min(16, (cores or 4) * 4)
+
+
+def prepare_images(tasks, *, pull_policy, disk_cleanup, disk_reserve_gib):
+    images = []
+
+    for image in sorted({task.image for task in tasks}):
+        images.append(
+            ensure_image(
+                image,
+                pull_policy=pull_policy,
+                disk_cleanup=disk_cleanup,
+                disk_reserve_gib=disk_reserve_gib,
+            )
+        )
+
+    return images
+
+
+def check_runtime(tasks):
+    for image in sorted({task.image for task in tasks if task.privileged}):
+        print(f"Runtime check: {image}")
+        subprocess.run([BIN / "preflight.sh", image], check=True)
 
 
 def archive_attempt(logs, name, attempt):
@@ -50,7 +72,8 @@ class Runner:
     dojo: Path
     results: Path
     attempts: int
-    timeout: str
+    timeout: int
+    init_timeout: int = 30
 
     def run_test(self, task: Task, test: Test) -> TestResult:
         name = task.key.replace("/", "~")
@@ -65,7 +88,8 @@ class Runner:
 
         env = {
             **os.environ,
-            "TEST_TIMEOUT": self.timeout,
+            "INIT_TIMEOUT": str(self.init_timeout),
+            "TEST_TIMEOUT": str(self.timeout),
             "INIT_LOG": str(init_log),
             "VERDICT_FILE": str(status),
         }

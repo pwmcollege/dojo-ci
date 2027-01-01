@@ -84,11 +84,11 @@ class Plan:
     missing: list[str] = field(default_factory=list)
     bad_public: list[str] = field(default_factory=list)
 
-    def add(self, task):
+    def add(self, task, *, expect_unlock=False):
         ready = []
 
         for test in task.tests:
-            if test.locked:
+            if test.locked and not (test.private and expect_unlock):
                 target = self.locked if test.private else self.bad_public
                 target.append(f"{task.key}/{test.path.name}")
             else:
@@ -109,10 +109,21 @@ class Plan:
         write_lines(results / "unusable-public-tests.txt", self.bad_public)
         write_lines(results / "plan.tsv", plan_rows(self.runnable))
 
-    def check(self, require_solve):
-        if self.bad_public:
-            sys.exit("Locked public tests:\n  " + "\n  ".join(self.bad_public))
+    def coverage_issues(self, require_solve):
+        issues = []
 
+        if self.bad_public:
+            issues.append("Locked public tests: " + ", ".join(self.bad_public))
+
+        if require_solve and self.missing:
+            issues.append(
+                f"Missing private tests: {len(self.missing)}\n  "
+                + "\n  ".join(self.missing)
+            )
+
+        return issues
+
+    def check(self, require_solve):
         if self.locked:
             print(f"Locked private tests: {len(self.locked)}")
             print("  " + "\n  ".join(self.locked))
@@ -121,11 +132,8 @@ class Plan:
             print(f"Untested: {len(self.untested)}")
             print("  " + "\n  ".join(self.untested))
 
-        if require_solve and self.missing:
-            sys.exit(
-                f"Missing private tests: {len(self.missing)}\n  "
-                + "\n  ".join(self.missing)
-            )
+        if issues := self.coverage_issues(require_solve):
+            sys.exit("\n".join(issues))
 
 
 def main():

@@ -1,11 +1,3 @@
-/*
- * Fixture interpreter arguments
- *
- *   argv[0] = "/usr/bin/exec-suid"
- *   argv[1] = "-- /usr/bin/python3 -I"     (the rest of the shebang line)
- *   argv[2] = "/challenge/server"          (the script itself)
- *   argv[3..] = the script's own arguments
- */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>

@@ -18,7 +18,7 @@ inputs:
     default: ""
 
   only:
-    description: Challenge IDs (space-separated)
+    description: Challenge IDs
     required: false
     default: ""
 
@@ -28,12 +28,12 @@ inputs:
     default: ""
 
   attempts:
-    description: Max attempts
+    description: Maximum attempts per test
     required: false
     default: "5"
 
   workers:
-    description: Workers per runner (0 for auto)
+    description: Workers per runner
     required: false
     default: "0"
 
@@ -48,9 +48,39 @@ inputs:
     default: "false"
 
   test-timeout:
-    description: Test timeout (seconds)
+    description: Test timeout in seconds
     required: false
     default: "600"
+
+  init-timeout:
+    description: Initialization timeout in seconds
+    required: false
+    default: "30"
+
+  pull-policy:
+    description: Image pull policy
+    required: false
+    default: missing
+
+  disk-cleanup:
+    description: Hosted Linux SDK cleanup policy
+    required: false
+    default: never
+
+  disk-reserve-gib:
+    description: Reserved disk space in GiB
+    required: false
+    default: "0"
+
+  summary-mode:
+    description: Summary detail level
+    required: false
+    default: auto
+
+  retention-days:
+    description: Log retention in days
+    required: false
+    default: "7"
 
 runs:
   using: composite
@@ -68,6 +98,12 @@ runs:
         TESTS_DIR: ${{ inputs.tests-dir }}
         REQUIRE_SOLVE: ${{ inputs.require-solve }}
         TEST_TIMEOUT: ${{ inputs.test-timeout }}
+        INIT_TIMEOUT: ${{ inputs.init-timeout }}
+        PULL_POLICY: ${{ inputs.pull-policy }}
+        DISK_CLEANUP: ${{ inputs.disk-cleanup }}
+        DISK_RESERVE_GIB: ${{ inputs.disk-reserve-gib }}
+        SUMMARY_MODE: ${{ inputs.summary-mode }}
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
         RESULTS: ${{ runner.temp }}/dojo-ci-results
       run: |
         set -euo pipefail
@@ -77,7 +113,13 @@ runs:
           --attempts "$ATTEMPTS"
           --workers "$WORKERS"
           --tests-dir "$TESTS_DIR"
+          --init-timeout "$INIT_TIMEOUT"
           --timeout "$TEST_TIMEOUT"
+          --pull-policy "$PULL_POLICY"
+          --disk-cleanup "$DISK_CLEANUP"
+          --disk-reserve-gib "$DISK_RESERVE_GIB"
+          --summary-mode "$SUMMARY_MODE"
+          --only "$ONLY"
           --results "$RESULTS"
         )
 
@@ -88,10 +130,6 @@ runs:
         if [ -n "$SINCE" ]; then
           args+=(--since "$SINCE")
         fi
-
-        for target in $ONLY; do
-          args+=(--only "$target")
-        done
 
         if [ "$REQUIRE_SOLVE" = "true" ]; then
           args+=(--require-solve)
@@ -107,4 +145,4 @@ runs:
         overwrite: ${{ inputs.batch != '' }}
         path: ${{ runner.temp }}/dojo-ci-results
         if-no-files-found: ignore
-        retention-days: 7
+        retention-days: ${{ inputs.retention-days }}

@@ -24,17 +24,29 @@ class MatrixTests(unittest.TestCase):
         self.summary = self.root / "summary.md"
         self.outputs = self.root / "outputs"
 
-    def plan(self, count=1, *args):
+    def public_test(self, key):
+        path = self.dojo / "tests/public" / key / "test_ready"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    def plan(self, count=1, *args, untested=(), shared=False):
         modules = [
             {
                 "id": f"module-{index}",
-                "image": f"fixture:{index}",
+                "image": "fixture:shared" if shared else f"fixture:{index}",
                 "challenges": [{"id": "one"}],
             }
             for index in range(1, count + 1)
         ]
 
         (self.dojo / "dojo.yml").write_text(yaml.safe_dump({"modules": modules}))
+
+        for index in range(1, count + 1):
+            if index not in untested:
+                self.public_test(f"module-{index}/one")
+
+        self.outputs.write_text("")
 
         subprocess.run(
             [
@@ -50,6 +62,7 @@ class MatrixTests(unittest.TestCase):
             check=True,
         )
 
+        self.data = json.loads((self.artifacts / "plan.json").read_text())
         return json.loads(self.outputs.read_text().removeprefix("matrix="))
 
     def publish(self, status="success", expected=0):
@@ -69,22 +82,44 @@ class MatrixTests(unittest.TestCase):
         return summary
 
     def record(self, job, verdict="solved", **changes):
+        batch = str(job)
         row = {
-            "key": f"module-{job}/one",
+            "key": self.data["batches"][batch][0],
             "verdict": verdict,
             "seconds": 9,
             "attempts": 1,
             **changes,
         }
 
+        if verdict in ("solved", "checked", "failed") and "tests" not in row:
+            row["tests"] = [
+                {
+                    "name": "test_ready",
+                    "verdict": verdict,
+                    "seconds": 9,
+                    "attempts": row["attempts"],
+                }
+            ]
+
         data = {
+            "generation": self.data["generation"],
+            "batch": batch,
+            "complete": True,
+            "metadata": {"image": self.data["details"][batch]["image"]},
             "results": [row],
-            "locked": [],
+            "issues": [],
             "started": 100 + job,
             "finished": 109 + job,
         }
 
         path = self.artifacts / f"results-{job}.json"
+        path.write_text(json.dumps(data))
+        return data
+
+    def rewrite(self, job, **changes):
+        path = self.artifacts / f"results-{job}.json"
+        data = json.loads(path.read_text())
+        data.update(changes)
         path.write_text(json.dumps(data))
 
     def test_five_modules_use_five_jobs_and_one_summary(self):
@@ -99,9 +134,11 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("🟢 Solved **5**", summary)
         self.assertIn("Tested **5/5**", summary)
         self.assertIn("Elapsed **13s**", summary)
-        self.assertEqual(summary.count("| 🟢 Solved |"), 5)
+        self.assertEqual(summary.count("/one` | 🟢 Solved |"), 5)
 
     def test_one_module_can_use_multiple_images(self):
+        self.public_test("module-1/two")
+        self.public_test("module-1/three")
         module = self.dojo / "module-1"
         module.mkdir()
         (module / "module.yml").write_text(
@@ -115,7 +152,7 @@ class MatrixTests(unittest.TestCase):
         plan = json.loads((self.artifacts / "plan.json").read_text())
         self.assertCountEqual(
             plan["batches"].values(),
-            [["module-1/two"], ["module-1/three", "module-1/one"]],
+            [["module-1/two"], ["module-1/one", "module-1/three"]],
         )
 
     def test_partial_selection_keeps_the_dojo_total(self):
@@ -129,11 +166,10 @@ class MatrixTests(unittest.TestCase):
         self.assertNotIn("module-2", summary)
 
     def test_failed_and_missing_jobs_preserve_other_results(self):
-        self.plan(5)
+        self.plan(5, untested=(5,))
         self.record(1)
         self.record(2, "checked")
         self.record(3, "failed")
-        self.record(4, "untested", seconds=-1, attempts=0)
 
         summary = self.publish("failure", expected=1)
 
@@ -149,7 +185,7 @@ class MatrixTests(unittest.TestCase):
 
         self.assertIn("Tested **3/5**", summary)
         self.assertIn("Passed **2**", summary)
-        self.assertIn("Job 5 · No results", summary)
+        self.assertIn("Job 4 · No results", summary)
 
     def test_empty_matrix_is_successful(self):
         subprocess.run(["git", "init", "-q"], cwd=self.dojo, check=True)
@@ -229,3 +265,189 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("Inconsistent test results for module-1/one", summary)
         self.assertIn("🟠 No result **1**", summary)
         self.assertIn("🟢 Solved **1**", summary)
+
+    def test_untested_selection_skips_all_jobs(self):
+        self.assertEqual(self.plan(3, untested=(1, 2, 3)), [])
+
+        summary = self.publish("skipped")
+        totals = json.loads((self.artifacts / "summary.json").read_text())["totals"]
+
+        self.assertIn("⚪ No test **3**", summary)
+        self.assertNotIn("No affected challenges", summary)
+        self.assertEqual(totals["selected"], 3)
+        self.assertEqual(totals["jobs"], 0)
+        self.assertEqual(totals["images"], 0)
+
+    def test_missing_required_tests_fail_without_jobs(self):
+        self.assertEqual(self.plan(1, "--require-solve", untested=(1,)), [])
+
+        summary = self.publish("skipped", expected=1)
+
+        self.assertIn("Missing private tests", summary)
+        self.assertIn("⚪ No test **1**", summary)
+
+    def test_missing_unlock_key_fails_without_jobs(self):
+        self.assertEqual(self.plan(1, "--missing-key", untested=(1,)), [])
+        self.assertIn("Missing GIT_CRYPT_KEY", self.publish("skipped", expected=1))
+
+    def test_locked_private_test_depends_on_expected_unlock(self):
+        private = self.dojo / "tests/private/module-1/one/solve"
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b"\x00GITCRYPT\x00test")
+
+        self.assertEqual(self.plan(1, untested=(1,)), [])
+        self.assertIn("Locked private tests (1)", self.publish("skipped"))
+
+        jobs = self.plan(1, "--expect-unlock", "--require-solve", untested=(1,))
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(
+            self.data["details"]["1"]["tests"], {"module-1/one": ["solve"]}
+        )
+        self.assertFalse(self.data["issues"])
+
+    def test_locked_public_test_is_a_planning_issue(self):
+        self.public_test("module-1/one").write_bytes(b"\x00GITCRYPT\x00test")
+
+        self.assertEqual(self.plan(1, "--expect-unlock"), [])
+        self.assertIn("Locked public tests", self.publish("skipped", expected=1))
+
+    def test_interrupted_job_keeps_completed_challenges(self):
+        self.plan(3, shared=True)
+        self.record(1, "checked")
+        self.rewrite(1, complete=False)
+
+        summary = self.publish("failure", expected=1)
+
+        self.assertIn("Incomplete job · 2 missing", summary)
+        self.assertIn("🟡 Checked **1**", summary)
+        self.assertIn("🟠 No result **2**", summary)
+
+    def test_complete_report_requires_every_key(self):
+        self.plan(2, shared=True)
+        self.record(1)
+
+        summary = self.publish(expected=1)
+        self.assertIn("Result keys differ from plan", summary)
+        self.assertIn("🟠 No result **2**", summary)
+
+    def test_duplicate_checkpoint_rows_fail_validation(self):
+        self.plan(2, shared=True)
+        data = self.record(1)
+        self.rewrite(1, complete=False, results=data["results"] * 2)
+
+        summary = self.publish(expected=1)
+        self.assertIn("Result keys differ from plan", summary)
+        self.assertIn("🟠 No result **2**", summary)
+
+    def test_new_generation_rejects_stale_report(self):
+        self.plan()
+        self.record(1)
+        self.plan()
+
+        summary = self.publish(expected=1)
+        self.assertIn("Wrong plan generation", summary)
+        self.assertIn("🟠 No result **1**", summary)
+
+    def test_failed_job_rerun_replaces_only_its_report(self):
+        self.plan(2)
+        self.record(1, "checked")
+        self.record(2, "failed")
+        self.record(2, "solved")
+
+        summary = self.publish()
+        self.assertIn("🟢 Solved **1**", summary)
+        self.assertIn("🟡 Checked **1**", summary)
+        self.assertIn("Passed **2**", summary)
+
+    def test_missing_tests_cannot_be_marked_successful(self):
+        self.plan(2)
+        self.record(1, tests=[])
+        self.record(2, "untested")
+
+        summary = self.publish(expected=1)
+        self.assertIn("Missing test details", summary)
+        self.assertIn("Invalid verdict", summary)
+        self.assertIn("🟠 No result **2**", summary)
+
+    def test_malformed_json_and_setup_errors_preserve_other_jobs(self):
+        self.plan(3)
+        self.record(1)
+        (self.artifacts / "results-2.json").write_text("{")
+        (self.artifacts / "results-3.json").write_text(
+            '{"setup_error":"Unlock failed"}'
+        )
+
+        summary = self.publish("failure", expected=1)
+        self.assertIn("Job 3 · Unlock failed", summary)
+        self.assertIn("🟢 Solved **1**", summary)
+        self.assertIn("🟠 No result **2**", summary)
+
+    def test_job_identity_and_script_membership(self):
+        self.plan(3)
+        self.record(1)
+        self.rewrite(1, batch="2")
+
+        wrong = self.record(2)
+        wrong["results"][0]["tests"][0]["name"] = "unplanned"
+        self.rewrite(2, results=wrong["results"])
+
+        self.record(3)
+        self.rewrite(3, metadata={"image": "other:tag"})
+
+        summary = self.publish(expected=1)
+        self.assertIn("Wrong plan generation or job ID", summary)
+        self.assertIn("Test names differ from plan", summary)
+        self.assertIn("Image differs from plan", summary)
+        self.assertIn("🟠 No result **3**", summary)
+
+    def test_shared_reference_with_different_image_ids(self):
+        self.plan(2, "--target-jobs", "2", shared=True)
+
+        for batch in (1, 2):
+            self.record(batch)
+            self.rewrite(
+                batch, metadata={"image": "fixture:shared", "image_id": str(batch)}
+            )
+
+        summary = self.publish()
+        self.assertIn("Image IDs differ for fixture:shared", summary)
+        self.assertIn("Passed **2**", summary)
+        data = json.loads((self.artifacts / "summary.json").read_text())
+        self.assertEqual(len(data["warnings"]), 1)
+        self.assertEqual(data["totals"]["images"], 1)
+
+    def test_parallelism_does_not_change_membership(self):
+        previous = None
+
+        for concurrency in (1, 4, 8, 12, 16):
+            jobs = self.plan(20, "--max-parallel", str(concurrency), shared=True)
+            self.assertEqual(len(jobs), 1)
+
+            if previous is not None:
+                self.assertEqual(previous, self.data["batches"])
+
+            previous = self.data["batches"]
+
+    def test_timeout_override_and_hosted_limit(self):
+        jobs = self.plan(32, "--workers", "16", "--timeout-minutes", "0", shared=True)
+        self.assertEqual(jobs[0]["timeout"], 115)
+
+        jobs = self.plan(32, "--workers", "1", "--timeout-minutes", "0", shared=True)
+        self.assertEqual(jobs[0]["timeout"], 360)
+
+        jobs = self.plan(32, "--workers", "1", "--timeout-minutes", "25", shared=True)
+        self.assertEqual(jobs[0]["timeout"], 25)
+
+    def test_invalid_report_metrics(self):
+        self.plan(3)
+
+        self.record(1, seconds=-10)
+        job = self.record(2)
+        job["results"][0]["tests"][0]["attempts"] = 0
+        self.rewrite(2, results=job["results"])
+        self.record(3)
+        self.rewrite(3, finished=1)
+
+        summary = self.publish(expected=1)
+        self.assertIn("🟠 No result **3**", summary)
+        self.assertIn("Invalid job times", summary)

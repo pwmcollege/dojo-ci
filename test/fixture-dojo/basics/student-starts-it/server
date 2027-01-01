@@ -1,5 +1,4 @@
 #!/usr/bin/exec-suid -- /usr/bin/python3 -I
-"""Hand the flag to anyone who connects. The student starts this one."""
 
 import pathlib
 import socket

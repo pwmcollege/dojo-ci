@@ -2,6 +2,11 @@ name: solve
 
 on:
   workflow_call:
+    outputs:
+      totals:
+        description: Challenge and job counts in JSON
+        value: ${{ jobs.challenges.outputs.totals }}
+
     inputs:
       dojo-ci-ref:
         description: dojo-ci ref
@@ -12,10 +17,42 @@ on:
         type: string
         default: ubuntu-latest
 
+      python-version:
+        description: Python version
+        type: string
+        default: "3.x"
+
       mode:
-        description: Selection mode (auto or all)
+        description: Challenge selection mode
         type: string
         default: auto
+
+      base-ref:
+        description: Comparison ref
+        type: string
+
+      only:
+        description: Challenge IDs
+        type: string
+
+      isolate:
+        description: Challenge IDs for dedicated jobs
+        type: string
+
+      max-parallel:
+        description: Maximum concurrent test jobs
+        type: number
+        default: 0
+
+      target-jobs:
+        description: Target test job count
+        type: number
+        default: 0
+
+      challenges-per-job:
+        description: Target challenges per job
+        type: number
+        default: 0
 
       tests-dir:
         description: Test directory
@@ -23,12 +60,12 @@ on:
         default: tests
 
       attempts:
-        description: Max attempts
+        description: Maximum attempts per test
         type: string
         default: "5"
 
       workers:
-        description: Workers per runner (0 for auto)
+        description: Workers per runner
         type: number
         default: 0
 
@@ -37,13 +74,18 @@ on:
         type: string
         default: "false"
 
+      init-timeout:
+        description: Initialization timeout in seconds
+        type: string
+        default: "30"
+
       test-timeout:
-        description: Test timeout (seconds)
+        description: Test timeout in seconds
         type: string
         default: "600"
 
       timeout-minutes:
-        description: Job timeout (minutes)
+        description: Job timeout in minutes
         type: number
         default: 60
 
@@ -51,6 +93,30 @@ on:
         description: Remove unused SDKs on GitHub-hosted Linux runners
         type: boolean
         default: false
+
+      pull-policy:
+        description: Image pull policy
+        type: string
+        default: missing
+
+      disk-cleanup:
+        description: Hosted Linux SDK cleanup policy
+        type: string
+
+      disk-reserve-gib:
+        description: Reserved disk space in GiB
+        type: number
+        default: 0
+
+      summary-mode:
+        description: Summary detail level
+        type: string
+        default: auto
+
+      retention-days:
+        description: Artifact retention in days
+        type: number
+        default: 7
 
     secrets:
       git-crypt-key:
@@ -80,11 +146,12 @@ jobs:
   plan:
     name: Plan jobs
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: ${{ inputs.timeout-minutes }}
+    timeout-minutes: ${{ inputs.timeout-minutes || 60 }}
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       revision: ${{ steps.ci.outputs.commit }}
       prefix: ${{ steps.plan.outputs.prefix }}
+      error: ${{ steps.plan.outputs.error }}
 
     steps:
       - name: Checkout dojo
@@ -105,7 +172,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          python-version: ${{ inputs.python-version }}
           check-latest: true
 
       - name: Install dependencies
@@ -115,6 +182,8 @@ jobs:
         id: scope
         env:
           MODE: ${{ inputs.mode }}
+          ONLY: ${{ inputs.only }}
+          BASE_REF: ${{ inputs.base-ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: .dojo-ci/bin/since-ref.sh
 
@@ -123,12 +192,25 @@ jobs:
         env:
           SINCE: ${{ steps.scope.outputs.since }}
           TESTS_DIR: ${{ inputs.tests-dir }}
-        run: |
-          echo "prefix=dojo-ci-data-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          .dojo-ci/bin/solve.sh . --plan-only \
-            --since "$SINCE" \
-            --tests-dir "$TESTS_DIR" \
-            --results "$RUNNER_TEMP/dojo-ci-plan"
+          ONLY: ${{ inputs.only }}
+          ISOLATE: ${{ inputs.isolate }}
+          MAX_PARALLEL: ${{ inputs.max-parallel }}
+          TARGET_JOBS: ${{ inputs.target-jobs }}
+          CHALLENGES_PER_JOB: ${{ inputs.challenges-per-job }}
+          WORKERS: ${{ inputs.workers }}
+          ATTEMPTS: ${{ inputs.attempts }}
+          INIT_TIMEOUT: ${{ inputs.init-timeout }}
+          TEST_TIMEOUT: ${{ inputs.test-timeout }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+          REQUIRE_SOLVE: ${{ inputs.require-solve }}
+          HAS_KEY: ${{ secrets.git-crypt-key != '' }}
+          ALLOW_LOCKED: ${{ github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name }}
+          DISK_CLEANUP: ${{ inputs.disk-cleanup || (inputs.free-disk-space && 'always' || 'never') }}
+          DISK_RESERVE_GIB: ${{ inputs.disk-reserve-gib }}
+          PULL_POLICY: ${{ inputs.pull-policy }}
+          SUMMARY_MODE: ${{ inputs.summary-mode }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: .dojo-ci/bin/plan-jobs.sh
 
       - name: Upload plan
         uses: actions/upload-artifact@v7
@@ -136,20 +218,24 @@ jobs:
           name: ${{ steps.plan.outputs.prefix }}-plan
           path: ${{ runner.temp }}/dojo-ci-plan/plan.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ inputs.retention-days }}
 
   test:
     name: ${{ matrix.batch.name }}
     needs: plan
     if: needs.plan.outputs.matrix != '[]'
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: ${{ inputs.timeout-minutes }}
+    timeout-minutes: ${{ matrix.batch.timeout }}
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max-parallel || 8 }}
       matrix:
         batch: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
+      - name: Record job start
+        run: echo "DOJO_CI_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout dojo
         uses: actions/checkout@v7
         with:
@@ -172,27 +258,25 @@ jobs:
       - name: Check disk usage
         run: df -h
 
-      - name: Free disk space
-        if: inputs.free-disk-space && runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /usr/local/.ghcup
-          df -h
-
       - name: Unlock private tests
+        id: unlock
         uses: ./.dojo-ci/actions/unlock-solves
         with:
           key: ${{ secrets.git-crypt-key }}
           allow-locked: ${{ github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name }}
 
       - name: Set up runtime
+        id: runtime
         uses: ./.dojo-ci/actions/setup-runtime
         with:
+          python-version: ${{ inputs.python-version }}
           dockerhub-username: ${{ secrets.dockerhub-username }}
           dockerhub-token: ${{ secrets.dockerhub-token }}
           ghcr-username: ${{ secrets.ghcr-username }}
           ghcr-token: ${{ secrets.ghcr-token }}
 
       - name: Run tests
+        id: run
         uses: ./.dojo-ci/actions/solve
         with:
           batch: ${{ matrix.batch.id }}
@@ -200,7 +284,30 @@ jobs:
           attempts: ${{ inputs.attempts }}
           workers: ${{ inputs.workers }}
           require-solve: ${{ inputs.require-solve }}
+          init-timeout: ${{ inputs.init-timeout }}
           test-timeout: ${{ inputs.test-timeout }}
+          pull-policy: ${{ inputs.pull-policy }}
+          disk-cleanup: ${{ inputs.disk-cleanup || (inputs.free-disk-space && 'always' || 'never') }}
+          disk-reserve-gib: ${{ inputs.disk-reserve-gib }}
+          retention-days: ${{ inputs.retention-days }}
+
+      - name: Record setup failure
+        if: failure()
+        env:
+          BATCH: ${{ matrix.batch.id }}
+          STAGE: >-
+            ${{ steps.unlock.outcome == 'failure' && 'Unlock'
+                || steps.runtime.outcome == 'failure' && 'Runtime setup'
+                || steps.run.outcome == 'failure' && 'Execution'
+                || 'Job setup' }}
+        run: |
+          directory="$RUNNER_TEMP/dojo-ci-results"
+          mkdir -p "$directory"
+          report="$directory/results-$BATCH.json"
+
+          if [ ! -f "$report" ]; then
+            printf '{"setup_error":"%s failed"}\n' "$STAGE" > "$report"
+          fi
 
       - name: Upload results
         if: always()
@@ -209,7 +316,7 @@ jobs:
           name: ${{ needs.plan.outputs.prefix }}-${{ matrix.batch.id }}
           path: ${{ runner.temp }}/dojo-ci-results/results-${{ matrix.batch.id }}.json
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: ${{ inputs.retention-days }}
           overwrite: true
 
       - name: Report disk usage
@@ -222,14 +329,18 @@ jobs:
     needs: [plan, test]
     if: ${{ !cancelled() }}
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: ${{ inputs.timeout-minutes }}
+    timeout-minutes: ${{ inputs.timeout-minutes || 60 }}
+    outputs:
+      totals: ${{ steps.summary.outputs.totals }}
 
     steps:
       - name: Check plan
         if: needs.plan.result != 'success'
+        env:
+          ERROR: ${{ needs.plan.outputs.error }}
         run: |
           echo '## Solve summary' >> "$GITHUB_STEP_SUMMARY"
-          echo '🔴 Planning failed' >> "$GITHUB_STEP_SUMMARY"
+          echo "🔴 Planning failed ${ERROR}" >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
       - name: Checkout dojo-ci
@@ -242,7 +353,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          python-version: ${{ inputs.python-version }}
           check-latest: true
 
       - name: Download results
@@ -254,7 +365,22 @@ jobs:
           merge-multiple: true
 
       - name: Publish summary
+        id: summary
         if: ${{ !cancelled() && needs.plan.result == 'success' && steps.download.outcome != 'skipped' }}
         env:
           STATUS: ${{ needs.test.result }}
+          SUMMARY_MODE: ${{ inputs.summary-mode }}
         run: python bin/matrix.py "$RUNNER_TEMP/dojo-ci-summary" "$STATUS"
+
+      - name: Upload summary
+        if: ${{ !cancelled() && steps.summary.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: dojo-ci-summary
+          path: |
+            ${{ runner.temp }}/dojo-ci-summary/summary.json
+            ${{ runner.temp }}/dojo-ci-summary/summary.tsv
+            ${{ runner.temp }}/dojo-ci-summary/tests.tsv
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+          overwrite: true

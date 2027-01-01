@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Reach across the veth pair into the challenge's namespace."""
 
 import socket
 import time

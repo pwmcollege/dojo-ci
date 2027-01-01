@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Runtime checks for privileged challenges.
 
 set -uo pipefail
 

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Hand the flag to anyone who connects. Runs as root, started by .init."""
 
 import pathlib
 import socket

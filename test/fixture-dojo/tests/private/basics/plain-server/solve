@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Ask the already-running server for the flag."""
 
 import socket
 

@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -98,6 +99,7 @@ class RunnerTests(unittest.TestCase):
             "boot-and-run.sh",
             """
             test "$TEST_TIMEOUT" = 600
+            test "$INIT_TIMEOUT" = 30
             echo checked > "$VERDICT_FILE"
             """,
         )
@@ -113,6 +115,34 @@ class RunnerTests(unittest.TestCase):
         self.run_suite(expected=1)
 
         self.assertEqual((self.dojo / "timeouts").read_text().splitlines(), ["600"] * 5)
+
+    def test_action_init_and_image_overrides(self):
+        self.script(
+            "docker",
+            """
+            if [ "$1" = pull ]; then
+                echo pulled > "$DOJO_PATH/pull"
+            fi
+            """,
+        )
+        self.script(
+            "boot-and-run.sh",
+            """
+            test "$INIT_TIMEOUT" = 45
+            test "$TEST_TIMEOUT" = 75
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        self.run_action(
+            PULL_POLICY="always",
+            INIT_TIMEOUT="45",
+            TEST_TIMEOUT="75",
+            SUMMARY_MODE="compact",
+        )
+
+        self.assertTrue((self.dojo / "pull").exists())
+        self.assertNotIn("All challenges", self.summary.read_text())
 
     def test_action_retry_and_timeout_overrides(self):
         self.script("boot-and-run.sh", 'echo "$TEST_TIMEOUT" >> "$1/timeouts"\nexit 1')
@@ -263,6 +293,79 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue((self.results / "results-1.json").is_file())
         self.assertEqual((self.results / "selected.txt").read_text(), "demo/one\n")
 
+    def test_worker_verifies_its_own_runtime_and_tests(self):
+        self.run_suite("--plan-only")
+        path = self.results / "plan.json"
+        data = json.loads(path.read_text())
+        expected = data["details"]["1"]
+
+        for field, value, message in (
+            ("image", "other:tag", "Image differs"),
+            ("tests", {"demo/one": ["test_missing"]}, "Tests differ"),
+            ("privileged", ["demo/one"], "Runtime settings differ"),
+        ):
+            with self.subTest(field=field):
+                data["details"]["1"] = {**expected, field: value}
+                path.write_text(json.dumps(data))
+                output = self.run_suite("--batch", path, "1", expected=1)
+                self.assertIn(message, output)
+
+    def test_worker_persists_each_completed_challenge(self):
+        public = self.dojo / "tests/public/demo/two/test"
+        public.parent.mkdir(parents=True)
+        public.touch()
+        self.run_suite("--plan-only")
+
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ "$3" = two ]; then
+                cp "$1/../results/results-1.json" "$1/partial.json"
+            fi
+
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        self.run_suite("--batch", self.results / "plan.json", "1", "--workers", "1")
+        partial = json.loads((self.dojo / "partial.json").read_text())
+        complete = json.loads((self.results / "results-1.json").read_text())
+
+        self.assertFalse(partial["complete"])
+        self.assertEqual([row["key"] for row in partial["results"]], ["demo/one"])
+        self.assertTrue(complete["complete"])
+        self.assertEqual(len(complete["results"]), 2)
+        self.assertEqual(partial["generation"], complete["generation"])
+        self.assertIn("setup_seconds", complete["metadata"])
+        self.assertIn("execution_seconds", complete["metadata"])
+        self.assertIn("pull_seconds", complete["metadata"])
+
+    def test_worker_reports_pull_failure(self):
+        self.run_suite("--plan-only")
+        self.script(
+            "docker",
+            """
+            if [ "$1" = pull ]; then
+                echo 'fixture pull failed' >&2
+                exit 1
+            fi
+            """,
+        )
+
+        self.run_suite(
+            "--batch",
+            self.results / "plan.json",
+            "1",
+            "--pull-policy",
+            "always",
+            expected=1,
+        )
+
+        failure = json.loads((self.results / "results-1.json").read_text())
+        self.assertIn("fixture pull failed", failure["issues"][0])
+        self.assertEqual(failure["results"][0]["verdict"], "missing")
+        self.assertTrue(failure["complete"])
+
     def test_missing_verdict_fails_even_with_a_passing_log(self):
         self.script("boot-and-run.sh", 'echo "CHECKED  demo/one"')
 
@@ -391,3 +494,64 @@ class RunnerTests(unittest.TestCase):
         output = self.run_suite("--only", "demo/unknown", expected=1)
 
         self.assertIn("Unknown challenge: demo/unknown", output)
+
+    def test_mixed_coverage_fails_summary_without_losing_completed_tests(self):
+        private = self.dojo / "tests/private/demo/two/solve"
+        private.parent.mkdir(parents=True)
+        private.touch()
+
+        self.script(
+            "boot-and-run.sh",
+            """
+            if [ "$6" = - ]; then
+                echo checked > "$VERDICT_FILE"
+            else
+                echo solved > "$VERDICT_FILE"
+            fi
+            """,
+        )
+
+        self.run_suite("--plan-only", "--require-solve")
+        self.run_suite("--batch", self.results / "plan.json", "1", "--require-solve")
+        self.run_command(
+            [self.bin / "matrix.py", self.results, "success"],
+            expected=1,
+        )
+
+        summary = self.summary.read_text()
+        self.assertIn("Missing private tests", summary)
+        self.assertIn("🟡 Checked **1**", summary)
+        self.assertIn("🟢 Solved **1**", summary)
+        self.assertIn("🟠 No result **0**", summary)
+
+    def test_worker_detects_changed_test_root(self):
+        shutil.copytree(self.dojo / "tests", self.dojo / "custom")
+        self.run_suite("--plan-only", "--tests-dir", "custom")
+        output = self.run_suite("--batch", self.results / "plan.json", "1", expected=1)
+
+        self.assertIn("Test directory differs from plan", output)
+
+    def test_each_required_image_gets_one_preflight(self):
+        (self.dojo / "dojo.yml").write_text(
+            "privileged: true\n"
+            "modules:\n"
+            "  - id: demo\n"
+            "    challenges:\n"
+            "      - {id: one, image: alpha}\n"
+            "      - {id: two, image: alpha}\n"
+            "      - {id: three, image: beta}\n"
+        )
+
+        for challenge in ("two", "three"):
+            path = self.dojo / "tests/public/demo" / challenge / "test"
+            path.parent.mkdir()
+            path.touch()
+
+        self.script("preflight.sh", 'echo "$1" >> "$(dirname "$0")/checks"')
+        self.script("boot-and-run.sh", 'echo checked > "$VERDICT_FILE"')
+
+        self.run_suite()
+
+        self.assertEqual(
+            (self.bin / "checks").read_text().splitlines(), ["alpha", "beta"]
+        )

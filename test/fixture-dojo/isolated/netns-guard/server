@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Hand the flag to anyone who reaches us inside the namespace."""
 
 import pathlib
 import socket

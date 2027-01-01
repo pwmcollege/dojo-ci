@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# boot-and-run.sh <dojo-dir> <module> <challenge> <image> <privileged> <solve|-> <public|->
 
 set -euo pipefail
 
@@ -15,8 +14,14 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 python=${PYTHON:-python3}
 container="dojo-ci-$module-$challenge-$$"
 
-init_timeout=30
+init_timeout=${INIT_TIMEOUT:-30}
 solve_timeout=${TEST_TIMEOUT:-600}
+
+# Keep the container alive through both timeouts and setup.
+lifetime=$((init_timeout + solve_timeout + 300))
+if (( lifetime < 3600 )); then
+  lifetime=3600
+fi
 
 # docker cp preserves symlinks.
 deref() {
@@ -70,7 +75,7 @@ docker run -d --rm --name "$container" --platform linux/amd64 \
   --add-host challenge.localhost:127.0.0.1 --add-host hacker.localhost:127.0.0.1 \
   --add-host vm:127.0.0.1 --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
   --pids-limit 1024 --cpus 4 --memory 4g "${caps[@]}" \
-  --entrypoint sh "$image" -c 'mkdir -p /challenge && exec sleep 1h' >/dev/null
+  --entrypoint sh "$image" -c 'mkdir -p /challenge && exec sleep "$1"' sh "$lifetime" >/dev/null
 
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 
