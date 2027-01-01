@@ -108,6 +108,28 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(data["peak_bytes"], 700)
         self.assertEqual(data["write_bytes_per_worker"], 67)
 
+    def test_parallel_setup_writes_are_excluded_from_worker_history(self):
+        data = {
+            "storage": {
+                "before": snapshot(1000),
+                "after_pull": snapshot(700),
+                "ready": snapshot(500),
+            },
+            "workers": 2,
+        }
+
+        with (
+            patch.object(Path, "stat", return_value=SimpleNamespace(st_dev=1)),
+            patch.object(
+                storage.shutil, "disk_usage", return_value=SimpleNamespace(free=350)
+            ),
+            storage.track_storage(data),
+        ):
+            pass
+
+        self.assertEqual(data["peak_bytes"], 650)
+        self.assertEqual(data["write_bytes_per_worker"], 75)
+
     def test_missing_snapshot_preserves_test_failure(self):
         data = {"storage": {"before": None}}
         with (

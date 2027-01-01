@@ -28,12 +28,15 @@ class ConfigTests(unittest.TestCase):
     def test_defaults(self):
         config = Config()
         self.assertEqual(config.tests_dir, (Path("tests"), Path(".github/tests")))
+        self.assertEqual(config.runtime.engine, "auto")
         self.assertEqual(config.runtime.timeout_minutes, "auto")
         self.assertFalse(config.runtime.require_solve)
         self.assertEqual(config.scheduler.mode, "auto")
+        self.assertEqual(config.scheduler.objective, "balanced")
         self.assertEqual(config.scheduler.max_parallel, 8)
         self.assertEqual(config.scheduler.workers, 0)
         self.assertEqual(config.storage.disk_reserve_gib, "auto")
+        self.assertEqual(config.cache.archives, "auto")
         self.assertEqual(config.summary.mode, "auto")
         self.assertEqual(config.manifest.mode, "strict")
         self.assertFalse(config.isolated("demo/task"))
@@ -171,11 +174,42 @@ manifest:
     def test_cache_switch(self):
         for value in ("auto", "off"):
             cache = parse_config(f"cache: {value}").cache
+            self.assertEqual(cache.archives, value)
             self.assertEqual(cache.history, value)
             self.assertEqual(cache.images, value)
             self.assertEqual(cache.dependencies, value)
 
         self.assertIs(yaml.safe_load("off"), False)
+
+    def test_engine_and_scheduling_options(self):
+        for engine, objective in (("docker", "speed"), ("cli", "economy")):
+            with self.subTest(engine=engine, objective=objective):
+                config = parse_config(
+                    f"""
+runtime:
+  engine: {engine}
+  timeout-minutes: 0
+
+scheduler:
+  objective: {objective}
+  max-parallel: 5
+  target-jobs: 20
+
+cache:
+  archives: off
+"""
+                )
+
+                self.assertEqual(config.runtime.engine, engine)
+                self.assertEqual(config.runtime.timeout_minutes, 0)
+                self.assertEqual(config.scheduler.objective, objective)
+                self.assertEqual(config.scheduler.max_parallel, 5)
+                self.assertEqual(config.scheduler.target_jobs, 20)
+                self.assertEqual(config.cache.archives, "off")
+                self.assertEqual(config.cache.images, "auto")
+
+                data = config.model_dump(mode="json", by_alias=True)
+                self.assertEqual(Config.model_validate(data), config)
 
     def test_automatic_counts(self):
         for value in ("auto", "0"):
@@ -255,6 +289,9 @@ modules:
             ("tests-dir: []", "tests-dir"),
             ("tests-dir: ''", "tests-dir"),
             ("tests-dir: [test, ' ']", "tests-dir"),
+            ("runtime: {engine: unknown}", "runtime.engine"),
+            ("scheduler: {objective: auto}", "scheduler.objective"),
+            ("cache: {archives: true}", "cache.archives"),
             ("runtime: {test-timeout: false}", "test-timeout"),
             ("runtime: {timeout-minutes: -1}", "timeout-minutes"),
             ("runtime: {attempts: '5'}", "attempts"),

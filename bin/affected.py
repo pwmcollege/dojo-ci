@@ -62,6 +62,7 @@ def config_changes(root, keys, directories, since, config):
 
     if (
         old.tests_dir != config.tests_dir
+        or old.runtime.engine != config.runtime.engine
         or old.runtime.require_solve != config.runtime.require_solve
         or old.runtime.timeout_minutes != config.runtime.timeout_minutes
         or old.checkout.include != config.checkout.include

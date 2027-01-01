@@ -4,9 +4,15 @@ Start with [the reusable workflow](../README.md#usage) in
 `.github/workflows/solve.yml`. The caller controls when the workflow runs.
 Use `.github/dojo-ci/config.yml` for repository settings.
 
-## Upgrading from v1.3
+## Upgrading
 
-The v1.4 workflow accepts three selection inputs. Keep `mode`, `base-ref`
+Existing v1.4 callers and config files work with v1.5. For local runs,
+update dependencies with `python3 -m pip install --upgrade -r requirements.txt`
+to install the Docker SDK.
+
+### From v1.3
+
+The workflow accepts three selection inputs. Keep `mode`, `base-ref`
 and `only` under `jobs.solve.with` if you use them. Move persistent options
 to the config file and give the caller `actions: read` and `contents: read`.
 
@@ -47,9 +53,10 @@ tests/public/basics/plain-server/test
 ```
 
 Each script needs a shebang. Scripts run as UID 1000 in `/home/hacker`.
-Discovery orders public tests, private tests and private solves by group,
-then by filename. The planner can split independent scripts into separate
-jobs for long timeouts. A script must work in a fresh container.
+The summary lists public tests, private tests and private solves in that
+order, then sorts each group by filename. Scripts run independently in
+fresh containers. Scripts for the same challenge can overlap or run in
+separate jobs. Each script must set up its own test state.
 
 Shared scripts can use symlinks. Keep tests outside challenge directories,
 which ship to students in full, including dotfiles.
@@ -110,8 +117,9 @@ branch history, the planner selects the full suite.
 An unknown challenge ID or an unresolved explicit `base-ref` fails planning.
 Changing `dojo.yml` selects the full suite. Changing `module.yml` selects
 that module. Changes to shared files and symlink targets select dependent
-challenges. Changes to effective runtime settings select the affected
-challenges. Changing only the summary presentation requires no test jobs.
+challenges. Script timeout changes select only affected challenges.
+Changing `runtime.engine` selects the full suite. Adjusting the scheduler
+objective or summary mode alone requires no test jobs.
 
 ### Manual and scheduled runs
 
@@ -175,12 +183,27 @@ wins. Invalid fields and ambiguous IDs still fail validation.
 
 | Key under `runtime` | Default | Unit or behavior |
 | --- | --- | --- |
+| `engine` | `auto` | Docker client for running scripts |
 | `attempts` | `5` | Maximum attempts per script |
 | `init-timeout` | `30` | Seconds per initialization |
 | `test-timeout` | `600` | Seconds per test attempt |
 | `solve-timeout` | Inherit `test-timeout` | Seconds per solve attempt |
 | `timeout-minutes` | `auto` | Job budget in minutes |
 | `require-solve` | `false` | Require one runnable solve per challenge |
+
+`runtime.engine: auto` uses the Docker SDK for Python when it can reach
+Docker through a local Unix socket. If the SDK or socket is unavailable,
+the runner falls back to the Docker CLI. Use `docker` to require the SDK
+or `cli` to use the CLI directly. Each attempt runs in a fresh container.
+
+Only failed scripts retry. Attempts for the same script never overlap.
+The runner queues retries behind pending scripts when the job budget
+allows. Tight deadlines preserve the planned challenge order and keep
+each retry sequence on its worker.
+
+On images with Python, the runner captures initialization output up to
+the exit of `.init`. Services started in the background can keep running
+without delaying the next step.
 
 Module and challenge settings override the corresponding repository
 defaults. Both accept `attempts`, `init-timeout`, `test-timeout`,
@@ -249,27 +272,61 @@ desired retry count explicitly.
 
 ### Runner allocation
 
-Each job uses one image. Challenges with the same image can share a job
-across modules. A large group can span multiple jobs. The scheduler weighs
-image pulls, setup, available workers, past execution times and queueing.
+Each job uses one image. Challenges from different modules can share a
+job, and one image can span several jobs. The scheduler estimates
+setup, image pulls, script runtime and queueing. When historical data is
+available, it also accounts for variation in runtime and the likelihood
+and cost of retries. For new scripts, it uses the median for the same
+kind of test in the module, then across modules. Each median needs three
+samples. The fallback is the overall median or 12 seconds without enough
+samples.
 
 | Key under `scheduler` | Default | Behavior |
 | --- | --- | --- |
 | `mode` | `auto` | Compare allocations or use `classic` for script counts |
+| `objective` | `balanced` | `balanced`, `speed` or `economy` |
 | `max-parallel` | `8` | Concurrent test jobs |
 | `target-jobs` | `auto` | Desired total across images |
 | `challenges-per-job` | `auto` | Desired batch size per image |
-| `workers` | `auto` | Four workers per CPU, up to 16 |
+| `workers` | `auto` | Adaptive worker count or a fixed positive integer |
 | `tolerance-percent` | `3` | Time tolerance, in percent |
 
-The planner compares up to 8,192 combinations of job counts exhaustively.
-For larger searches it evaluates each possible next split against the
-whole queue. Among schedules within the tolerance of the fastest estimate,
-it prefers the fewest runner minutes, then the smallest total download.
-A feasible classic schedule sets the upper bound on estimated elapsed time.
+#### Scheduling objectives
 
-For manual sizing, set either `target-jobs` or `challenges-per-job`.
-This example requests 20 jobs with up to eight active at once.
+| Objective | Schedule selection |
+| --- | --- |
+| `balanced` | Fewest runner minutes within the configured time tolerance |
+| `speed` | Shortest estimated elapsed time |
+| `economy` | Fewest runner minutes with at least 15% tolerance |
+
+If the fastest schedule takes ten minutes, `balanced` considers schedules
+up to 10m 18s at the default 3% tolerance. `economy` allows up to 11m 30s.
+A feasible classic schedule still caps the estimated elapsed time.
+
+```yaml
+scheduler:
+  objective: speed
+```
+
+The planner uses branch-and-bound search for small sets of possible
+allocations and local search for larger ones. When runner time is equal, it
+prefers smaller downloads and fewer jobs. Preview an objective locally with
+`./bin/solve.sh /path/to/dojo --plan-only --explain --objective speed`.
+
+#### Workers and manual sizing
+
+Each worker runs one script at a time. The runner assigns the longest
+estimated scripts first. A worker that finishes early can take a pending
+script from another worker on the same runner.
+
+With `workers: auto`, the runner starts with up to four workers per CPU,
+capped at 16. It adjusts concurrency based on CPU, memory, disk usage,
+startup times and throughput. A positive integer sets a fixed limit.
+Use `workers: 1` to run one script at a time per job.
+
+Use `target-jobs` or `challenges-per-job` for manual sizing. Both bypass
+the automatic objective, as does `mode: classic`. This example requests
+20 jobs with up to eight active at once.
 
 ```yaml
 scheduler:
@@ -336,6 +393,9 @@ Public GHCR packages support anonymous pulls. Local runs use existing
 Docker logins. See the [secrets reference](../README.md#secrets) for
 Docker Hub.
 
+Each job can prepare its image while checkout and dependency installation
+are still running. Tests start once all three steps finish.
+
 The runner measures free space on the filesystem backing the active image
 store. Paths on the same device share capacity, including `/mnt` on some
 hosts. When the registry provides a `linux/amd64` digest, jobs use that
@@ -362,12 +422,27 @@ history changes only the estimates. Every selected script still runs.
 
 | Key under `cache` | `auto` (default) | `off` |
 | --- | --- | --- |
+| `archives` | Reuse challenge files in memory | Rebuild each archive |
 | `dependencies` | Use the local pip cache | Bypass the pip cache |
 | `images` | Reuse local images per pull policy | Request a fresh pull |
 | `history` | Read previous job timings | Skip timing history |
 
-Set `cache: off` to disable all three. For a local replay, pass a timing
-file with `--history FILE` when planning.
+The SDK reuses challenge archives across scripts and retries in a job.
+The runner keeps up to 128 MiB of archives in memory and drops each
+entry when its challenge finishes. It processes larger archives without
+caching them. The Docker CLI rebuilds archives for each attempt.
+
+To disable archive reuse, set `cache.archives` to `off`.
+
+```yaml
+cache:
+  archives: off
+```
+
+Set `cache: off` to disable all four options. Local runs and
+`--plan-only` accept a timing file via `--history FILE`. Matrix jobs read
+the timing data from the plan. If the plan exceeds the job output limit,
+the workflow keeps the assignments and omits the timing data.
 
 ## Results and reruns
 
@@ -396,5 +471,10 @@ The **Tests** table lists public checks, private checks and solutions.
 attempt, setup and cleanup. The two solve timing tables include only
 successful solve execution in their totals. Multiple solutions appear
 under one challenge, with a separate row for each solution.
+
+**Attempt details** identifies initialization errors, infrastructure
+failures, script failures and timeouts during initialization or execution.
+**Runner statistics** lists job sizes, worker counts, image pull times,
+setup and execution times, and disk usage.
 
 See [workflow outputs](../README.md#outputs) for downstream jobs.

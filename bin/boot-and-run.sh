@@ -29,41 +29,29 @@ else
   fi
 fi
 
-# Run inside the container so Docker startup and transport stay out of script time.
-# shellcheck disable=SC2329
-measure() {
-  local phase=$1 limit=$2 program=$3
-  local -a command=("$program")
+guest=$(<"$here/guest.bash")
 
-  if (( limit > 0 )); then
-    if [ "$phase" = init ]; then
-      command=(timeout -k 10 "$limit" "$program")
-    else
-      command=(timeout "$limit" "$program")
-    fi
+failure=infrastructure
+started=false
+
+# shellcheck disable=SC2329
+finish() {
+  local code=$1
+  local TIMEFORMAT="cleanup %R"
+
+  if [ "$started" = true ]; then
+    { time docker rm -f "$container" >/dev/null 2>&1; } 2>>"$timings" || true
   fi
 
-  if command -v python3 >/dev/null; then
-    python3 -I -S -c '
-import subprocess
-import sys
-import time
-
-start = time.monotonic()
-status = subprocess.call(sys.argv[2:], stderr=subprocess.STDOUT)
-elapsed = time.monotonic() - start
-
-print(sys.argv[1], elapsed, file=sys.stderr)
-sys.exit(status)
-' "$phase" "${command[@]}"
-  else
-    # Minimal images may only provide Bash.
-    local TIMEFORMAT="$phase %R"
-    time "${command[@]}" 2>&1
+  if (( code != 0 )) && [ -n "${FAILURE_FILE:-}" ]; then
+    if [[ $failure == init && $code == 124 && $init_timeout != 0 ]]; then
+      failure=init-timeout
+    fi
+    printf '%s\n' "$failure" > "$FAILURE_FILE"
   fi
 }
 
-timer=$(declare -f measure)
+trap 'finish $?' EXIT
 
 # docker cp preserves symlinks.
 deref() {
@@ -88,6 +76,8 @@ check_script() {
   }
 }
 
+failure=script
+
 if [ "$solve" != - ]; then
   solve=$(deref "$solve")
   check_script SOLVE "$solve"
@@ -103,6 +93,7 @@ fi
   exit 1
 }
 
+failure=infrastructure
 flag=$("$python" "$here/flagen.py")
 
 caps=(--cap-add SYS_PTRACE)
@@ -119,13 +110,7 @@ docker run -d --rm --name "$container" --platform linux/amd64 \
   --pids-limit 1024 --cpus 4 --memory 4g "${caps[@]}" \
   --entrypoint sh "$image" -c 'mkdir -p /challenge && exec sleep "$1"' sh "$lifetime" >/dev/null
 
-# shellcheck disable=SC2329
-cleanup() {
-  local TIMEFORMAT="cleanup %R"
-  { time docker rm -f "$container" >/dev/null 2>&1; } 2>>"$timings" || true
-}
-
-trap 'cleanup' EXIT
+started=true
 
 wait_for_challenge() {
   local attempt
@@ -147,31 +132,13 @@ wait_for_challenge
 "$python" "$here/challenge-tar.py" "$dojo_dir/$module/$challenge" "$dojo_dir" |
   docker cp - "$container:/challenge"
 
-# Reserve stdin for the flag. Batched find -exec propagates errors under set -e.
-docker exec -i -e INIT_TIMEOUT="$init_timeout" "$container" bash -c "$timer"'
-set -e
-exec 3>&2 2>&1
+failure=init
 
-find /challenge/ -mindepth 1 -exec chown root:root {} \;
-find /challenge/ -mindepth 1 -exec chmod 4755 {} \;
-
-grep -q "^hacker:" /etc/passwd || echo "hacker:x:1000:1000:hacker:/home/hacker:/bin/bash" >>/etc/passwd
-grep -q "^hacker:" /etc/group  || echo "hacker:x:1000:" >>/etc/group
-
-mkdir -p /home/hacker/.config
-chown 1000:1000 /home/hacker /home/hacker/.config
-chmod 755 /home/hacker /home/hacker/.config
-
-mkdir -p /run/challenge
-ln -sfT /challenge/bin /run/challenge/bin
-
-read -r -t 5 flag && printf "%s\n" "$flag" | install -m 400 /dev/stdin /flag
-test -s /flag
-
-if [ -x /challenge/.init ]; then
-  PATH="/run/challenge/bin:$PATH" measure init "$INIT_TIMEOUT" /challenge/.init 2>&3
-fi
+docker exec -i -e INIT_TIMEOUT="$init_timeout" "$container" bash -c "$guest"'
+  initialize
 ' <<<"$flag" >"${INIT_LOG:-/dev/stderr}" 2>>"$timings"
+
+failure=infrastructure
 
 # Read the full stream to avoid SIGPIPE with grep -q.
 leaks=$(docker exec "$container" sh -c 'tr "\0" "\n" </proc/1/environ | grep -ci flag || true')
@@ -193,9 +160,17 @@ install_script() {
 }
 
 run_as_student() {
-  docker exec -u 1000 -w /home/hacker "$container" bash -c "$timer"'
+  docker exec -u 1000 -w /home/hacker "$container" bash -c "$guest"'
     measure script "$1" "$2"
   ' bash "$script_timeout" "$1" 2>>"$timings"
+}
+
+script_failure() {
+  failure=script
+
+  if [[ $1 == 124 && $script_timeout != 0 ]]; then
+    failure="timeout"
+  fi
 }
 
 leaked() {
@@ -211,6 +186,8 @@ if [ "$check" != - ]; then
   out=$(run_as_student /tmp/test)
   rc=$?
   set -e
+
+  script_failure "$rc"
 
   # Check before logging failures. Exit 3 disables retries.
   if leaked "$out"; then
@@ -238,12 +215,15 @@ if [ "$solve" = - ]; then
   exit 0
 fi
 
+failure=infrastructure
 install_script "$solve" /tmp/solve
 
 set +e
 out=$(run_as_student /tmp/solve)
 rc=$?
 set -e
+
+script_failure "$rc"
 
 if [[ $out == *"$flag"* ]]; then
   if [ -n "${VERDICT_FILE:-}" ]; then

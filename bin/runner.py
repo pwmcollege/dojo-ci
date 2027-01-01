@@ -2,33 +2,25 @@ import math
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
+from dispatch import ScriptQueue
 from images import ensure_image
 from plan import Task, Test
-from report import Attempt, Result, TestResult
+from report import Attempt, Result
+from workers import QueueBudget, WorkerLimit
 
 BIN = Path(__file__).resolve().parent
 NO_RETRY = 3
 
 
-def worker_count(requested):
-    if requested:
-        return requested
-
-    cores = (
-        os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()
-    )
-
-    return min(16, (cores or 4) * 4)
-
-
 def prepare_images(
     tasks, *, pull_policy, disk_cleanup, disk_reserve_gib, metadata=None, workers=1
 ):
+    capacity = min(workers, sum(len(task.tests) for task in tasks))
     images = []
 
     for image in sorted({task.image for task in tasks}):
@@ -39,7 +31,7 @@ def prepare_images(
                 disk_cleanup=disk_cleanup,
                 disk_reserve_gib=disk_reserve_gib,
                 metadata=(metadata or {}).get(image),
-                workers=min(workers, len(tasks)),
+                workers=capacity,
             )
         )
 
@@ -72,7 +64,7 @@ def read_verdict(key, status):
     return "failed"
 
 
-def read_timings(path, verdict, elapsed):
+def read_timings(path, verdict, elapsed, reason=""):
     stages = {}
 
     if path.exists():
@@ -83,7 +75,11 @@ def read_timings(path, verdict, elapsed):
                 print(line, file=sys.stderr)
                 continue
 
-            seconds = float(value.replace(",", "."))
+            try:
+                seconds = float(value.replace(",", "."))
+            except ValueError:
+                print(f"WARNING  Invalid {phase} duration", file=sys.stderr)
+                continue
 
             if math.isfinite(seconds) and seconds >= 0:
                 stages[phase] = round(seconds, 6)
@@ -91,7 +87,7 @@ def read_timings(path, verdict, elapsed):
         path.unlink()
 
     setup = max(0.0, elapsed - sum(stages.values()))
-    return Attempt(verdict, setup=round(setup, 6), **stages)
+    return Attempt(verdict, setup=round(setup, 6), reason=reason, **stages)
 
 
 @dataclass(frozen=True)
@@ -101,92 +97,95 @@ class Runner:
     attempts: int
     timeout: int
     init_timeout: int = 30
+    engine: object = None
 
-    def run_test(self, task: Task, test: Test) -> TestResult:
+    def launch(self, task: Task, test: Test, env, output):
+        if self.engine:
+            return self.engine.run(self.dojo, task, test, env, output)
+
+        process = subprocess.run(
+            [BIN / "boot-and-run.sh", self.dojo, *task.arguments(test)],
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        return process.returncode
+
+    def advance(self, progress):
+        task = progress.task
+        test = progress.test
+        attempt = len(progress.attempts) + 1
         name = task.key.replace("/", "~")
 
         if len(task.tests) > 1:
-            name += f".{test.scope}.{test.path.name}"
+            # Keep script names distinct from the .init and .failure suffixes.
+            script = test.path.name.replace("%", "%25").replace(".", "%2E")
+            name += f".{test.scope}.{script}"
 
         logs = self.results / "logs"
         log = logs / f"{name}.log"
         init_log = logs / f"{name}.init.log"
         timings = self.results / "time" / f"{name}.stages"
         status = self.results / "status" / name
+        failure = self.results / "status" / f"{name}.failure"
 
-        init_timeout = (
-            self.init_timeout if test.init_timeout is None else test.init_timeout
-        )
+        if attempt > 1:
+            archive_attempt(logs, name, attempt - 1)
+
+        for path in (status, timings, failure):
+            path.unlink(missing_ok=True)
+
         timeout = self.timeout if test.timeout is None else test.timeout
-        attempts = self.attempts if test.attempts is None else test.attempts
-
+        init = self.init_timeout if test.init_timeout is None else test.init_timeout
         env = {
             **os.environ,
-            "INIT_TIMEOUT": str(init_timeout),
+            "INIT_TIMEOUT": str(init),
             "TEST_TIMEOUT": str(timeout),
             "TEST_SCOPE": test.scope,
             "INIT_LOG": str(init_log),
             "TIMING_FILE": str(timings),
             "VERDICT_FILE": str(status),
+            "FAILURE_FILE": str(failure),
         }
 
         started = monotonic()
-        details = []
+        with log.open("w") as output:
+            try:
+                code = self.launch(task, test, env, output)
+            except OSError as error:
+                print(error, file=output)
+                code = 125
 
-        for attempt in range(1, attempts + 1):
-            if attempt > 1:
-                archive_attempt(logs, name, attempt - 1)
+        elapsed = monotonic() - started
+        verdict = read_verdict(task.key, status) if code == 0 else "failed"
+        reason = ""
+        if verdict == "failed":
+            if failure.exists():
+                reason = failure.read_text().strip()
+            elif code == 124:
+                reason = "init-timeout"
+            elif code in (0, 125):
+                reason = "infrastructure"
+            else:
+                reason = "script"
 
-            status.unlink(missing_ok=True)
-            timings.unlink(missing_ok=True)
-            attempt_start = monotonic()
+        detail = read_timings(timings, verdict, elapsed, reason)
+        progress.attempts.append(detail)
+        progress.seconds += elapsed
 
-            with log.open("w") as output:
-                process = subprocess.run(
-                    [BIN / "boot-and-run.sh", self.dojo, *task.arguments(test)],
-                    env=env,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                )
-
-            elapsed = monotonic() - attempt_start
-            verdict = (
-                read_verdict(task.key, status) if process.returncode == 0 else "failed"
-            )
-            details.append(read_timings(timings, verdict, elapsed))
-
-            if process.returncode in (0, NO_RETRY):
-                break
-
-            if attempt < attempts:
-                print(f"RETRY    {task.key}/{test.identifier}  (attempt {attempt + 1})")
-
-        elapsed = round(monotonic() - started, 6)
-        result = TestResult(
-            test.path.name,
-            verdict,
-            elapsed,
-            len(details),
-            test.scope,
-            tuple(details),
+        progress.retry = code not in (0, NO_RETRY) and attempt < (
+            test.attempts or self.attempts
         )
+        if progress.retry:
+            print(f"RETRY    {task.key}/{test.identifier}  (attempt {attempt + 1})")
+            return detail
 
         if verdict == "failed":
             print(f"FAILED   {task.key}/{test.identifier}", file=sys.stderr)
             print(log.read_text(errors="replace"), end="", file=sys.stderr)
 
-        return result
-
-    def run_one(self, task: Task) -> Result:
-        started = monotonic()
-        tests = tuple(self.run_test(task, test) for test in task.tests)
-        elapsed = round(monotonic() - started, 6)
-
-        verdict = Result.test_verdict(tests)
-        attempts = max(test.attempts for test in tests)
-
-        return Result(task.key, verdict, elapsed, attempts, tests)
+        return detail
 
     def record(self, result: Result):
         name = result.key.replace("/", "~")
@@ -206,18 +205,74 @@ class Runner:
         if result.passed:
             print(f"{result.verdict.upper():<9}{result.key}")
 
-    def run(self, tasks, workers):
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = {pool.submit(self.run_one, task): task for task in tasks}
+    def run(
+        self,
+        tasks,
+        workers,
+        *,
+        adaptive=False,
+        history=None,
+        timings=None,
+        metadata=None,
+        budget=None,
+    ):
+        if not tasks:
+            return
 
-            for future in as_completed(pending):
-                task = pending[future]
+        budget = budget or QueueBudget()
+        ready = ScriptQueue(tasks, workers, timings or {}, budget.defer_retries)
+        capacity = ready.capacity
+        metadata = metadata if metadata is not None else {}
+        limit = None
 
-                try:
-                    result = future.result()
-                except OSError as error:
-                    print(f"ERROR    {task.key}  ({error})", file=sys.stderr)
-                    result = Result(task.key, "failed")
+        if adaptive and capacity > 1:
+            limit = WorkerLimit(capacity, history or {}, metadata)
 
-                self.record(result)
-                yield result
+        pending = {}
+        peak = 0
+
+        with ThreadPoolExecutor(max_workers=capacity) as pool:
+            while ready or pending:
+                slots = capacity
+                if limit and ready and monotonic() < budget.full_speed_at:
+                    slots = limit.adjust()
+
+                while ready and len(pending) < slots:
+                    progress = ready.take()
+                    pending[pool.submit(self.advance, progress)] = progress
+
+                peak = max(peak, len(pending))
+                timeout = 1 if ready and slots < capacity else None
+                done, _ = wait(pending, timeout, FIRST_COMPLETED)
+
+                for future in done:
+                    progress = pending.pop(future)
+                    task = progress.task
+
+                    try:
+                        detail = future.result()
+                    except OSError as error:
+                        print(f"ERROR    {task.key}  ({error})", file=sys.stderr)
+                        detail = Attempt("failed", reason="infrastructure")
+                        progress.attempts.append(detail)
+                        progress.retry = False
+
+                    if limit:
+                        limit.observe(detail.setup)
+
+                    result = ready.finish(progress)
+                    if result is None:
+                        continue
+
+                    if self.engine:
+                        self.engine.discard(self.dojo, task.key)
+
+                    self.record(result)
+                    yield result
+
+        metadata["workers"] = peak
+        if limit:
+            if capacity == workers:
+                metadata["worker_hint"] = limit.limit
+            if limit.startup is not None:
+                metadata["startup_seconds"] = round(limit.startup, 4)

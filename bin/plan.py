@@ -52,6 +52,14 @@ class Task:
     privileged: bool
     tests: tuple[Test, ...]
 
+    def __post_init__(self):
+        # Each split of a challenge starts with a different script.
+        first = self.tests[0].path if self.tests else None
+        object.__setattr__(self, "_hash", hash((self.key, first)))
+
+    def __hash__(self):
+        return self._hash
+
     def arguments(self, test):
         module, challenge = self.key.split("/", 1)
 
@@ -152,7 +160,10 @@ class Plan:
             self.missing.append(task.key)
 
         if ready:
-            self.runnable.append(replace(task, tests=tuple(ready)))
+            if len(ready) != len(task.tests):
+                task = replace(task, tests=tuple(ready))
+
+            self.runnable.append(task)
         else:
             self.untested.append(task.key)
 

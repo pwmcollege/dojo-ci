@@ -3,10 +3,13 @@ import random
 import unittest
 from collections import Counter
 from contextlib import redirect_stdout
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 
+from bin import forecast, job_queue
 from bin.config import Config, parse_config
+from bin.estimates import Estimates
 from bin.plan import Task
 from bin.plan import Test as Script
 from bin.scheduler import allocate, budget_minutes, schedule
@@ -54,7 +57,7 @@ class AllocationTests(unittest.TestCase):
 
         for scripts, expected, elapsed, download in (
             (("test",), 8, 150, 48),
-            (("test", "solve"), 14, 324, 84),
+            (("test", "solve"), 16, 300, 96),
         ):
             with self.subTest(scripts=scripts):
                 tasks = [challenge(i, *scripts) for i in range(640)]
@@ -68,6 +71,30 @@ class AllocationTests(unittest.TestCase):
                 self.assertEqual(len(jobs), expected)
                 self.assertIn(f"Estimated {elapsed}.0s", log.getvalue())
                 self.assertIn(f"Known downloads {download}.00 GiB", log.getvalue())
+
+    def test_independent_scripts_can_fill_the_second_runner(self):
+        config = parse_config("scheduler: {objective: speed}")
+        tasks = [challenge(i, "test", "solve") for i in range(10)]
+        jobs = self.plan(tasks, config, workers=16)
+        self.assertEqual([len(job) for job in jobs], [5, 5])
+
+        # Both halves now fit into a single wave, including all scripts.
+        self.assertEqual(len(self.plan(tasks[:8], config, workers=16)), 1)
+
+    def test_shared_execution_preserves_the_full_timeout_budget(self):
+        task = challenge("one", "test", "solve")
+        config = Config()
+        history = {
+            "scripts": {"demo/one/private/solve": 100, "demo/one/public/test": 5}
+        }
+
+        for timeout, execution in [("auto", 100), (0, 100), (60, 105)]:
+            with self.subTest(timeout=timeout):
+                config.runtime.timeout_minutes = timeout
+                model = forecast.Forecast(2, {task: 6300}, history, {}, config=config)
+                job = model.job([task])
+                self.assertEqual(job.seconds - model.startup["base"], execution)
+                self.assertEqual(job.budget, 6300)
 
     def test_small_push_expands_only_if_workers_can_help(self):
         tasks = [challenge(i) for i in range(80)]
@@ -279,11 +306,11 @@ def score(counts, groups, parallel):
     return sum(seconds), traffic, len(seconds), elapsed
 
 
-def oracle(groups, parallel):
+def oracle(groups, parallel, tolerance=3):
     counts = [range(1, group[0] + 1) for group in groups]
     feasible = [score(choice, groups, parallel) for choice in product(*counts)]
     fastest = min(item[-1] for item in feasible)
-    bound = min(fastest * 1.03, feasible[0][-1])
+    bound = min(fastest * (1 + tolerance / 100), feasible[0][-1])
 
     return min(item for item in feasible if item[-1] <= bound)
 
@@ -319,16 +346,190 @@ class MixedImageTests(unittest.TestCase):
                         tasks.append(task)
                         history["scripts"][f"{task.key}/public/test"] = per_test
 
-                with self.subTest(groups=groups, parallel=parallel):
-                    jobs = allocate(
-                        tasks, config=config, workers=1, history=history, images=images
-                    )
+                for objective, tolerance in (
+                    ("balanced", 3),
+                    ("speed", 0),
+                    ("economy", 15),
+                ):
+                    config.scheduler.objective = objective
 
-                    actual = Counter(int(job[0].image) for job in jobs)
-                    counts = [actual[index] for index in range(count)]
-                    self.assertEqual(
-                        score(counts, groups, parallel), oracle(groups, parallel)
-                    )
-                    groups_checked += 1
+                    with self.subTest(
+                        groups=groups, parallel=parallel, objective=objective
+                    ):
+                        jobs = allocate(
+                            tasks,
+                            config=config,
+                            workers=1,
+                            history=history,
+                            images=images,
+                        )
 
-        self.assertEqual(groups_checked, 30)
+                        actual = Counter(int(job[0].image) for job in jobs)
+                        counts = [actual[index] for index in range(count)]
+                        self.assertEqual(
+                            score(counts, groups, parallel),
+                            oracle(groups, parallel, tolerance),
+                        )
+                        groups_checked += 1
+
+        self.assertEqual(groups_checked, 90)
+
+
+class ForecastTests(unittest.TestCase):
+    def test_retry_probability_and_independent_variance(self):
+        task = challenge("one", "test", "solve")
+        profiles = {
+            "demo/one/public/test": {"mean_seconds": 6, "deviation_seconds": 3},
+            "demo/one/private/solve": {
+                "mean_seconds": 10,
+                "deviation_seconds": 0,
+                "retry_rate": 0.5,
+                "retry_seconds": 8,
+            },
+        }
+        old = {"demo/one/private/solve": 50}
+
+        # Expected time is 20 seconds. Combined standard deviation is 5 seconds.
+        estimates = Estimates({"scripts": old, "profiles": profiles})
+        self.assertEqual(estimates.durations(task)[0], 25)
+        tests = tuple(replace(test, attempts=1) for test in task.tests)
+        once = replace(task, tests=tests)
+        self.assertEqual(estimates.durations(once)[0], 19)
+
+    def test_legacy_and_missing_script_timings(self):
+        task = challenge("example", "test", "solve")
+        previous = {"demo/example/public/test": 8}
+        estimates = Estimates({"scripts": previous})
+        self.assertEqual(estimates.durations(task)[0], 20)
+
+    def test_unseen_scripts_use_module_then_kind_then_global_history(self):
+        scripts = {}
+        for index in range(3):
+            scripts[f"demo/{index}/private/solve"] = 100 + index
+            scripts[f"second/{index}/private/solve"] = 300 + index
+            scripts[f"demo/{index}/public/test"] = 2 + index
+
+        estimates = Estimates({"scripts": scripts})
+        local = challenge("new", "test", "solve")
+        distant = replace(local, key="third/new")
+        unknown = Script(Path("test"), private=True)
+
+        self.assertEqual(estimates.durations(local), (104, (3, 101)))
+        self.assertEqual(estimates.durations(distant), (204, (3, 201)))
+        self.assertEqual(estimates.script_seconds(local, unknown), 101)
+
+    def test_profiles_override_prior_timings_and_respect_one_attempt(self):
+        task = challenge("one")
+        name = "demo/one/public/test"
+        profile = {
+            "mean_seconds": 10,
+            "deviation_seconds": 3,
+            "retry_rate": 0.5,
+            "retry_seconds": 8,
+        }
+        estimates = Estimates({"scripts": {name: 120}, "profiles": {name: profile}})
+        test = task.tests[0]
+        self.assertEqual(estimates.script_seconds(task, test), 19)
+        self.assertEqual(estimates.script_seconds(task, replace(test, attempts=1)), 13)
+
+    def test_retry_risk_changes_first_job_without_changing_budget(self):
+        tasks = [challenge(i, image=str(i)) for i in range(2)]
+        history = {
+            "profiles": {
+                "demo/0/public/test": {"mean_seconds": 60},
+                "demo/1/public/test": {
+                    "mean_seconds": 5,
+                    "retry_rate": 0.5,
+                    "retry_seconds": 90,
+                },
+            }
+        }
+
+        config = Config()
+        jobs = allocate(tasks, config=config, workers=1, history=history)
+
+        self.assertEqual(jobs[0][0].key, "demo/1")
+        self.assertEqual([budget_minutes(job, config, 1) for job in jobs], [63, 63])
+
+    def test_worker_hint_is_a_forecast_only_for_automatic_workers(self):
+        tasks = [challenge(i) for i in range(8)]
+        history = {"images": {"base": {"worker_hint": 2}}}
+        config = Config()
+
+        automatic = allocate(tasks, workers=16, history=history, config=config)
+        self.assertEqual(len(automatic), 4)
+        self.assertTrue(all(budget_minutes(job, config, 16) == 63 for job in automatic))
+
+        config.scheduler.workers = 16
+        fixed = allocate(tasks, workers=16, history=history, config=config)
+        self.assertEqual(len(fixed), 1)
+
+    def test_objectives_choose_distinct_job_counts(self):
+        tasks = [challenge(i) for i in range(4)]
+        history = {"scripts": {f"{task.key}/public/test": 1 for task in tasks}}
+        config = Config()
+        config.scheduler.max_parallel = 4
+
+        for objective, expected in (("speed", 4), ("balanced", 2), ("economy", 1)):
+            config.scheduler.objective = objective
+            jobs = allocate(tasks, workers=1, history=history, config=config)
+            self.assertEqual(len(jobs), expected)
+
+        config.scheduler.tolerance_percent = 25
+        self.assertEqual(forecast.tolerance(config.scheduler), 25)
+        config.scheduler.target_jobs = 3
+        self.assertEqual(len(allocate(tasks, workers=1, config=config)), 3)
+
+    def test_exact_search_prunes_globally_slow_combinations(self):
+        profiles = [
+            [[job_queue.Job([], seconds, 0, 0)] for seconds in (1, 10, 20)]
+            for _ in range(5)
+        ]
+        stats = forecast.SearchStats()
+        results = list(forecast.branch_and_bound(profiles, 5, 256, 1, 3, stats))
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(stats.evaluated, 1)
+        self.assertGreater(stats.pruned, 0)
+
+    def test_local_search_crosses_equal_bottlenecks(self):
+        config = parse_config("scheduler: {max-parallel: 16}")
+        tasks = [
+            challenge(f"{image}-{i}", image=f"img:{image}")
+            for image in range(4)
+            for i in range(20)
+        ]
+        log = io.StringIO()
+        with redirect_stdout(log):
+            jobs = allocate(tasks, workers=1, config=config, explain=True)
+
+        self.assertEqual(
+            Counter(job[0].image for job in jobs), {f"img:{i}": 4 for i in range(4)}
+        )
+        self.assertIn("Search local", log.getvalue())
+        self.assertIn("Critical path", log.getvalue())
+
+    def test_critical_path_swap_beats_longest_first(self):
+        jobs = [job_queue.Job([], seconds, 0, 0) for seconds in (8, 7, 6, 5, 4)]
+        self.assertEqual(max(job_queue.lanes(jobs, 2)[1]), 17)
+
+        reordered = job_queue.launch(jobs, 2)
+        self.assertEqual(max(job_queue.lanes(reordered, 2)[1]), 15)
+        self.assertCountEqual(jobs, reordered)
+
+    def test_job_order_never_increases_predicted_time(self):
+        rng = random.Random(152)
+        for _ in range(75):
+            parallel = rng.randrange(1, 16)
+            durations = [rng.randrange(1, 300) for _ in range(rng.randrange(1, 150))]
+            jobs = [
+                job_queue.Job([], seconds, 0, 0)
+                for seconds in sorted(durations, reverse=True)
+            ]
+
+            ordered = job_queue.launch(jobs, parallel)
+            self.assertCountEqual(map(id, ordered), map(id, jobs))
+            self.assertLessEqual(
+                queue_time([job.seconds for job in ordered], parallel),
+                queue_time([job.seconds for job in jobs], parallel),
+            )

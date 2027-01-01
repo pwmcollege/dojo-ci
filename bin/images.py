@@ -31,6 +31,17 @@ class UnsupportedPlatform(ValueError):
     pass
 
 
+def worker_count(requested):
+    if requested:
+        return requested
+
+    cores = (
+        os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()
+    )
+
+    return min(16, (cores or 4) * 4)
+
+
 def docker_output(*args):
     return subprocess.check_output(
         ["docker", *args],
@@ -418,6 +429,19 @@ def inspect_image(image):
     return docker_output("image", "inspect", "--format", "{{.Id}}", image)
 
 
+def verify_reserve(metadata, snapshot, reserve_gib, stage):
+    if not snapshot or reserve_gib == "auto":
+        return
+
+    if metadata["reserve_bytes"] > snapshot["free_bytes"]:
+        raise ImageTooLarge(
+            f"Insufficient space {stage} {metadata['image']} "
+            f"({format_size(metadata['reserve_bytes'])} reserved, "
+            f"{format_size(snapshot['free_bytes'])} free)",
+            metadata,
+        )
+
+
 def ensure_image(
     image,
     *,
@@ -457,17 +481,7 @@ def ensure_image(
         after = snapshots["after_pull"]
         result["disk_bytes"] = storage.used_bytes(before, after)
 
-        if (
-            after
-            and disk_reserve_gib != "auto"
-            and result["reserve_bytes"] > after["free_bytes"]
-        ):
-            raise ImageTooLarge(
-                f"Insufficient space after pulling {image} "
-                f"({format_size(result['reserve_bytes'])} reserved, "
-                f"{format_size(after['free_bytes'])} free)",
-                result,
-            )
+        verify_reserve(result, after, disk_reserve_gib, "after pulling")
 
         try:
             image_id = inspect_image(reference)

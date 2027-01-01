@@ -60,7 +60,15 @@ class RunnerTests(unittest.TestCase):
         return output
 
     def run_suite(self, *args, expected=0):
-        command = [self.bin / "solve.sh", self.dojo, "--results", self.results, *args]
+        command = [
+            self.bin / "solve.sh",
+            self.dojo,
+            "--results",
+            self.results,
+            "--engine",
+            "cli",
+            *args,
+        ]
 
         return self.run_command(command, expected)
 
@@ -197,7 +205,7 @@ class RunnerTests(unittest.TestCase):
 
         self.run_suite("--only", "demo/one", "--require-solve")
 
-        self.assertEqual(
+        self.assertCountEqual(
             (self.dojo / "calls").read_text().splitlines(),
             ["test", "test_startup", "test_startup", "solve", "solve_alternate"],
         )
@@ -266,7 +274,7 @@ class RunnerTests(unittest.TestCase):
 
         self.run_suite("--only", "demo/one", "--require-solve")
 
-        self.assertEqual(
+        self.assertCountEqual(
             (self.dojo / "calls").read_text().splitlines(),
             ["public 15", "private 15", "private 3600", "private 0", "private 0"],
         )
@@ -304,6 +312,34 @@ class RunnerTests(unittest.TestCase):
         )
 
         self.run_suite("--only", "demo/one", "--timeout", "0", "--init-timeout", "0")
+
+    def test_background_service_does_not_hold_init_output_open(self):
+        init = self.bin / "fixture-init"
+        self.script(
+            "fixture-init",
+            """
+            echo started
+            echo ready >&2
+            (sleep 0.5; echo background) &
+            """,
+        )
+
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; measure init 0 "$2"',
+                "bash",
+                self.bin / "guest.bash",
+                init,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        self.assertEqual(result.stdout, "started\nready\n")
+        self.assertTrue(result.stderr.startswith("init "))
 
     def test_stage_timer_excludes_docker_startup_and_transport(self):
         (self.dojo / "demo/one").mkdir(parents=True)
@@ -446,6 +482,40 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("<td><code>demo/one</code></td><td>Public</td>", summary)
         self.assertNotIn("Solve time by", summary)
         self.assertIn("| `demo/two` | ⚪ No test |", summary)
+
+    def test_history_drives_local_and_matrix_dispatch(self):
+        (self.public.parent / "test_long").touch()
+        history = self.root / "timings.json"
+        calls = self.dojo / "calls"
+        history.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "images": {},
+                    "scripts": {"demo/one/public/test_long": 150},
+                }
+            )
+        )
+        self.script(
+            "boot-and-run.sh",
+            """
+            echo "${7##*/}" >> "$1/calls"
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        self.run_suite("--workers", "1", "--history", history)
+        self.assertEqual(calls.read_text().splitlines(), ["test_long", "test"])
+        calls.unlink()
+
+        self.run_suite("--plan-only", "--workers", "1", "--history", history)
+        self.run_suite("--batch", self.results / "plan.json", "1")
+        self.assertEqual(calls.read_text().splitlines(), ["test_long", "test"])
+        calls.unlink()
+
+        self.configure({"cache": {"history": "off"}})
+        self.run_suite("--workers", "1", "--history", history)
+        self.assertEqual(calls.read_text().splitlines(), ["test", "test_long"])
 
     def test_matrix_worker_only_writes_its_own_results(self):
         self.run_suite("--plan-only", "--only", "demo/one")

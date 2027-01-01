@@ -373,6 +373,84 @@ class ReportTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 TestResult.from_dict({**asdict(test), **changes})
 
+    def test_attempt_failures_keep_their_cause_through_a_successful_retry(self):
+        reasons = {
+            "infrastructure": "infrastructure",
+            "init": "initialization",
+            "init-timeout": "initialization timeout",
+            "script": "script",
+            "timeout": "script timeout",
+        }
+        failures = [Attempt("failed", setup=1, reason=reason) for reason in reasons]
+        test = case("solve", *failures, Attempt("solved", script=1))
+        self.publish([Result("demo/one", "solved", 10, test.attempts, (test,))])
+
+        raw = json.loads(self.data.read_text())["results"][0]["tests"][0]
+        self.assertEqual(TestResult.from_dict(raw), test)
+        self.assertEqual(raw["details"][-1]["reason"], "")
+        self.assertEqual([row["reason"] for row in raw["details"][:-1]], list(reasons))
+
+        details = self.section("Attempt details")
+        for label in reasons.values():
+            self.assertIn(f"🔴 Failed ({label})", details)
+
+        self.assertNotIn("Performance", self.summary.read_text())
+        self.assertIn("1.000s", self.section("Solve time by challenge"))
+        self.assertNotIn("Failed", self.section("Solve time by challenge"))
+
+    def test_attempt_reason_is_optional_for_legacy_results(self):
+        test = TestResult.from_dict(
+            {
+                "name": "test",
+                "scope": "public",
+                "verdict": "failed",
+                "attempts": 1,
+                "seconds": 2,
+                "details": [{"verdict": "failed", "script": 1}],
+            }
+        )
+        self.assertEqual(test.details[0].reason, "")
+        self.assertEqual(test.details[0].label, "🔴 Failed")
+
+        for reason in ("unknown", None, False, []):
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                Attempt("failed", reason=reason)
+
+        with self.assertRaisesRegex(ValueError, "failure reason"):
+            Attempt("checked", reason="init")
+
+    def test_extra_retry_time_differs_from_discarded_attempts(self):
+        test = case(
+            "solve",
+            Attempt("failed", 2, 3, 60, 0.5, "timeout"),
+            Attempt("solved", 1, 1, 0.25, 0.25),
+            total=69,
+        )
+        self.assertEqual(test.first_attempt_seconds, 65.5)
+        self.assertEqual(test.retry_seconds, 3.5)
+        self.assertEqual(test.retry_waste_seconds, 66.5)
+        self.assertEqual(test.solve_seconds, 0.25)
+
+        no_measurements = TestResult("solve", "solved", 90, 3)
+        self.assertEqual(no_measurements.first_attempt_seconds, 30)
+        self.assertEqual(no_measurements.retry_seconds, 60)
+        self.assertEqual(no_measurements.retry_waste_seconds, 60)
+
+        single = case("solve", Attempt("solved", script=0.25), total=1.25)
+        self.assertEqual(single.first_attempt_seconds, 1.25)
+        self.assertEqual(single.retry_seconds, 0)
+        self.assertEqual(single.retry_waste_seconds, 0)
+
+        zero = case(
+            "solve",
+            Attempt("failed", setup=0, reason="infrastructure"),
+            Attempt("solved", script=3),
+            total=3,
+        )
+        self.assertEqual(zero.first_attempt_seconds, 0)
+        self.assertEqual(zero.retry_seconds, 3)
+        self.assertEqual(zero.retry_waste_seconds, 0)
+
     def test_merged_cells_remain_valid_for_unusual_names(self):
         tests = (case("test_A&B<1>", Attempt("checked", script=0.001)),)
         self.publish([Result("demo/a<b>", "checked", 10, 1, tests)])

@@ -6,7 +6,7 @@ by image and estimated runtime, and publishes one summary.
 
 [Setup guide](docs/consumer-setup.md) |
 [Local use](#local-use) |
-[Upgrading from v1.3](docs/consumer-setup.md#upgrading-from-v13)
+[Upgrading](docs/consumer-setup.md#upgrading)
 
 ## Usage
 
@@ -59,9 +59,11 @@ use the module and challenge IDs from the dojo manifests.
 | `private/<module>/<challenge>/` | `test`, `test_*` | Exit 0, no flag |
 | `private/<module>/<challenge>/` | `solve`, `solve_*` | Print the flag |
 
-Each attempt runs in a fresh container. Only failed scripts retry. Public
-and private tests may share a filename. A duplicate in the same scope and
-challenge across both roots fails planning.
+Scripts for the same challenge can run concurrently. Each attempt uses a
+fresh container. Only failed scripts retry. Public and private tests may
+share a filename.
+Planning fails if both roots define the same script for the same challenge
+and scope.
 
 ## Configuration
 
@@ -88,12 +90,17 @@ The defaults are five attempts per script, 30 seconds for initialization
 and 600 seconds for execution. A zero timeout disables the corresponding
 timer. GitHub's job limit still applies.
 
-The planner allows up to eight concurrent jobs by default. Additional jobs
-queue. One image can use multiple runners, and multiple modules can share
-a runner when they use the same image.
+The planner allows eight concurrent jobs by default. Additional jobs
+queue. One image can use multiple runners, and modules that use the same
+image can share a runner. Each runner adjusts the number of concurrent
+scripts to its workload.
 
-See the [configuration reference](docs/consumer-setup.md#configuration)
-for overrides, [job sizing](docs/consumer-setup.md#runner-allocation) and
+The default `balanced` objective favors fewer runner minutes within 3%
+of the fastest estimated schedule. Set `scheduler.objective` to `speed`
+for the shortest estimate or `economy` for a wider time allowance.
+
+See [configuration](docs/consumer-setup.md#configuration),
+[runner allocation](docs/consumer-setup.md#runner-allocation) and
 [timeouts](docs/consumer-setup.md#timeouts).
 
 ## Inputs
@@ -138,7 +145,8 @@ without a key skip encrypted tests. See
 **Solve time** measures each successful solve script from start to finish.
 It excludes setup, initialization, failed attempts, cleanup and all
 `test` and `test_*` scripts. Expand **Tests** for per-script timings
-and **Attempt details** for retries and failures.
+and **Attempt details** for retries and failure causes. Expand
+**Runner statistics** for startup, pull times and disk usage.
 
 The final job reads batch results from the run's job logs. The workflow
 uploads no artifacts and creates no repository caches. See
@@ -167,7 +175,10 @@ python3 -m pip install --upgrade -r requirements.txt
 ./bin/solve.sh /path/to/dojo --plan-only --explain
 ```
 
-Running scripts requires Docker with `linux/amd64` support.
+For validation and planning alone, use `requirements-plan.txt`.
+Running scripts requires Docker with `linux/amd64` support. The default
+engine uses the Docker SDK for Python when available and falls back to
+the Docker CLI. Use `--engine cli` to select the CLI explicitly.
 
 ```bash
 ./bin/solve.sh /path/to/dojo --since origin/main

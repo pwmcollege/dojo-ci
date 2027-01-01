@@ -3,51 +3,91 @@
 import argparse
 import base64
 import json
+import lzma
 import os
 import re
 import subprocess
 import zlib
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import sleep
 
-CHUNK = 2048
+CHUNK = 4096
 MARKER = "dojo-ci:v1"
+XZ_MARKER = "dojo-ci:v2"
 BATCH_STEP = "Record batch results"
 HISTORY_STEP = "Record timing history"
 API_ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError)
 
 
+def read_payload(path):
+    raw = path.read_bytes()
+    if not raw.startswith(b'{"complete":false,"generation":'):
+        return raw
+
+    footer = raw.rfind(b"\n", 0, -1) + 1
+    if raw.endswith(b"}\n") and raw.startswith(b'],"finished":', footer):
+        return raw
+
+    # A torn checkpoint still has an immutable first line and complete rows.
+    head, _, rest = raw.partition(b"\n")
+    if not head.endswith(b',"results":['):
+        return raw
+
+    data = json.loads(head + b"]}")
+    data["finished"] = max(path.stat().st_mtime, data["started"])
+    data["metadata"] = {"image": data.pop("image")}
+    data["issues"] = []
+    for line in rest.split(b"\n")[:-1]:
+        data["results"].append(json.loads(line.removeprefix(b",")))
+
+    return json.dumps(data, separators=(",", ":")).encode()
+
+
 def record(path):
-    data = json.loads(path.read_bytes())
-    raw = json.dumps(data, separators=(",", ":")).encode()
-    encoded = base64.b64encode(zlib.compress(raw)).decode()
+    raw = read_payload(path)
+    if len(raw) >= 64 * 1024:
+        marker = XZ_MARKER
+        compressed = lzma.compress(raw, preset=1)
+    else:
+        marker = MARKER
+        compressed = zlib.compress(raw)
+
+    encoded = base64.b64encode(compressed).decode()
     count = (len(encoded) + CHUNK - 1) // CHUNK
 
     print("::group::Run measurements")
     for index in range(count):
         offset = index * CHUNK
-        print(f"{MARKER} {index + 1}/{count} {encoded[offset : offset + CHUNK]}")
+        print(f"{marker} {index + 1}/{count} {encoded[offset : offset + CHUNK]}")
     print("::endgroup::")
 
 
-def decode(log):
-    parts = re.findall(rf"(?:^|\s){MARKER} (\d+)/(\d+) (\S+)", log)
+def measurements(log):
+    parts = re.findall(r"(?:^|\s)(dojo-ci:v[12]) (\d+)/(\d+) (\S+)", log)
     if not parts:
         raise ValueError("Missing measurements")
 
-    for index, (number, count, _) in enumerate(parts, 1):
-        if int(number) != index or int(count) != len(parts):
+    marker = parts[0][0]
+    for index, (version, number, count, _) in enumerate(parts, 1):
+        if version != marker or int(number) != index or int(count) != len(parts):
             raise ValueError("Incomplete measurements")
 
-    encoded = "".join(chunk for _, _, chunk in parts)
+    encoded = "".join(chunk for _, _, _, chunk in parts)
     compressed = base64.b64decode(encoded, validate=True)
-    data = json.loads(zlib.decompress(compressed))
+    decompress = lzma.decompress if marker == XZ_MARKER else zlib.decompress
+    raw = decompress(compressed)
+    data = json.loads(raw)
 
     if not isinstance(data, dict):
         raise TypeError("Invalid measurements")
 
-    return data
+    return data, raw
+
+
+def decode(log):
+    return measurements(log)[0]
 
 
 def api(path, *, paginate=False):
@@ -66,17 +106,17 @@ def latest_jobs(run_id):
     pages = json.loads(api(path, paginate=True))
 
     # A partial rerun replaces only the jobs it actually executed.
-    jobs = [job for page in pages for job in page["jobs"]]
+    jobs = {job["id"]: job for page in pages for job in page["jobs"]}
     newest = {}
-    for job in jobs:
+    for job in jobs.values():
         name = job["name"]
         newest[name] = max(newest.get(name, 0), job["run_attempt"])
 
-    return [job for job in jobs if job["run_attempt"] == newest[job["name"]]]
+    return [job for job in jobs.values() if job["run_attempt"] == newest[job["name"]]]
 
 
 def step_number(job, name):
-    for step in job["steps"]:
+    for step in job.get("steps") or ():
         if step["name"] == name and step["conclusion"] != "skipped":
             return step["number"]
 
@@ -89,21 +129,26 @@ def read_step(job, name):
         return None
 
     path = f"jobs/{job['id']}"
-    for delay, suffix in [(0, f"steps/{step}/logs"), (2, "logs"), (8, "logs")]:
+
+    # Give the step time to appear before downloading the entire job log.
+    step_log = f"steps/{step}/logs"
+    for delay, suffix in [(0, step_log), (2, step_log), (8, "logs")]:
         if delay:
             sleep(delay)
 
         try:
-            return decode(api(f"{path}/{suffix}"))
-        except (*API_ERRORS, zlib.error):
+            return measurements(api(f"{path}/{suffix}"))
+        except (*API_ERRORS, zlib.error, lzma.LZMAError):
             continue
 
     print(f"::warning::Measurements unavailable for job {job['id']}")
     return None
 
 
-def batch_jobs(run_id, expected):
-    jobs = []
+def batch_jobs(run_id, plan):
+    expected = plan["batches"].keys()
+    details = plan.get("details", {})
+    candidates = defaultdict(list)
 
     for delay in (0, 1, 3):
         if delay:
@@ -114,18 +159,31 @@ def batch_jobs(run_id, expected):
         except API_ERRORS:
             continue
 
-        jobs = []
+        candidates.clear()
+        completed = set()
+
         for job in latest:
             name = job["name"].rsplit(" / ", 1)[-1]
-            match = re.match(r"#(\d+)\s", name)
-            if match and (batch := str(int(match[1]))) in expected:
-                jobs.append((batch, job))
+            match = re.match(r"#(\d+)\s+(\S+)", name)
+            if not match:
+                continue
 
-        completed = {batch for batch, job in jobs if job["status"] == "completed"}
+            batch = str(int(match[1]))
+            if batch not in expected:
+                continue
+
+            image = details.get(batch, {}).get("image")
+            if image and match[2] != image:
+                continue
+
+            candidates[batch].append(job)
+            if job["status"] == "completed":
+                completed.add(batch)
+
         if completed == expected:
             break
 
-    return jobs
+    return candidates
 
 
 def collect(directory):
@@ -137,29 +195,28 @@ def collect(directory):
     for batch in expected:
         (directory / f"results-{batch}.json").unlink(missing_ok=True)
 
-    jobs = batch_jobs(os.environ["GITHUB_RUN_ID"], expected)
+    candidates = batch_jobs(os.environ["GITHUB_RUN_ID"], plan)
 
-    def fetch(item):
-        batch, job = item
-        data = read_step(job, BATCH_STEP)
-
-        if (
-            data
-            and data.get("generation") == plan["generation"]
-            and data.get("batch") == batch
-        ):
-            return batch, data
-
-        return batch, None
-
-    found = set()
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for batch, data in pool.map(fetch, jobs):
-            if data is None:
+    def fetch(batch):
+        for job in candidates[batch]:
+            result = read_step(job, BATCH_STEP)
+            if result is None:
                 continue
 
-            (directory / f"results-{batch}.json").write_text(json.dumps(data))
-            found.add(batch)
+            data, raw = result
+            if (
+                data.get("generation") != plan["generation"]
+                or data.get("batch") != batch
+            ):
+                continue
+
+            (directory / f"results-{batch}.json").write_bytes(raw)
+            return batch
+
+        return None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found = {batch for batch in pool.map(fetch, candidates) if batch}
 
     print(f"Batch results {len(found)}/{len(expected)}")
 
@@ -179,8 +236,9 @@ def history(run_id, output):
             and step_number(job, HISTORY_STEP) is not None
         ]
 
-        if len(summaries) == 1 and (data := read_step(summaries[0], HISTORY_STEP)):
-            output.write_text(json.dumps(data))
+        if len(summaries) == 1 and (record := read_step(summaries[0], HISTORY_STEP)):
+            _, raw = record
+            output.write_bytes(raw)
             return
 
     except API_ERRORS:

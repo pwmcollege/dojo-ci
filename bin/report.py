@@ -17,6 +17,14 @@ LABELS = {
     "missing": "🟠 No result",
 }
 
+FAILURE_REASONS = {
+    "infrastructure": "infrastructure",
+    "init": "initialization",
+    "init-timeout": "initialization timeout",
+    "script": "script",
+    "timeout": "script timeout",
+}
+
 ScriptVerdict = Literal["solved", "checked", "failed"]
 
 
@@ -27,10 +35,18 @@ class Attempt:
     init: float | None = None
     script: float | None = None
     cleanup: float | None = None
+    reason: str = ""
 
     def __post_init__(self):
         if self.verdict not in ("solved", "checked", "failed"):
             raise ValueError("Invalid attempt verdict")
+
+        if self.reason != "" and (
+            self.verdict != "failed"
+            or not isinstance(self.reason, str)
+            or self.reason not in FAILURE_REASONS
+        ):
+            raise ValueError("Invalid attempt failure reason")
 
         for seconds in (self.setup, self.init, self.script, self.cleanup):
             if seconds is None:
@@ -42,6 +58,18 @@ class Attempt:
                 or seconds < 0
             ):
                 raise ValueError("Invalid attempt duration")
+
+    @property
+    def seconds(self):
+        return sum_times((self.setup, self.init, self.script, self.cleanup))
+
+    @property
+    def label(self):
+        label = LABELS[self.verdict]
+        if self.reason:
+            return f"{label} ({FAILURE_REASONS[self.reason]})"
+
+        return label
 
 
 @dataclass(frozen=True)
@@ -92,6 +120,33 @@ class TestResult:
     @property
     def init_seconds(self):
         return self.details[-1].init if self.details else None
+
+    @property
+    def first_attempt_seconds(self):
+        if self.attempts <= 1:
+            return self.seconds
+
+        first = self.details[0].seconds if self.details else None
+        if first is None:
+            return self.seconds / self.attempts
+
+        return min(first, self.seconds)
+
+    @property
+    def retry_seconds(self):
+        return self.seconds - self.first_attempt_seconds
+
+    @property
+    def retry_waste_seconds(self):
+        if self.attempts <= 1:
+            return 0
+
+        # Discarded attempts can be much longer than the successful retry.
+        final = self.details[-1].seconds if self.details else None
+        if final is None:
+            return self.retry_seconds
+
+        return max(0, self.seconds - final)
 
     @property
     def solve_seconds(self):
@@ -343,7 +398,7 @@ def attempt_table(results, full):
                         cell(precise_time(attempt.init)),
                         cell(precise_time(attempt.script)),
                         cell(precise_time(attempt.cleanup)),
-                        cell(LABELS[attempt.verdict]),
+                        cell(attempt.label),
                     )
                 )
 

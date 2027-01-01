@@ -11,6 +11,10 @@ inputs:
     description: Planning job
     default: "false"
 
+  batch:
+    description: Matrix job ID
+    default: ""
+
   dependencies:
     description: Runner-local dependency cache
     default: auto
@@ -38,30 +42,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v7
-      with:
-        python-version: "3.x"
-        check-latest: true
-
-    - name: Install dependencies
-      shell: bash
-      env:
-        DEPENDENCIES: ${{ inputs.dependencies }}
-        DOJO_CI: ${{ inputs.dojo-ci-path }}
-      run: |
-        if [ "$DEPENDENCIES" = off ]; then
-          export PIP_NO_CACHE_DIR=1
-        fi
-
-        python -m pip install --upgrade --quiet -r "$DOJO_CI/requirements.txt"
-
-    - name: Load legacy netfilter
-      if: inputs.planning != 'true'
-      shell: bash
-      run: |
-        sudo modprobe ip_tables iptable_filter
-        grep -q '^ip_tables ' /proc/modules
-
     - name: Sign in to Docker Hub
       if: inputs.dockerhub-username != ''
       shell: bash
@@ -81,3 +61,41 @@ runs:
       run: |
         printf '%s' "$GHCR_TOKEN" |
           docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+
+    - name: Prepare image
+      if: inputs.planning != 'true' && inputs.batch != ''
+      shell: bash
+      env:
+        BATCH: ${{ inputs.batch }}
+        DOJO_CI: ${{ inputs.dojo-ci-path }}
+      run: python3 "$DOJO_CI/bin/warm_image.py" "$RUNNER_TEMP/dojo-ci-plan/plan.json" "$BATCH"
+
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.x"
+        check-latest: true
+
+    - name: Install dependencies
+      shell: bash
+      env:
+        PLANNING: ${{ inputs.planning }}
+        DEPENDENCIES: ${{ inputs.dependencies }}
+        DOJO_CI: ${{ inputs.dojo-ci-path }}
+      run: |
+        if [ "$DEPENDENCIES" = off ]; then
+          export PIP_NO_CACHE_DIR=1
+        fi
+
+        requirements=requirements.txt
+        if [ "$PLANNING" = true ]; then
+          requirements=requirements-plan.txt
+        fi
+
+        python -m pip install --upgrade --quiet -r "$DOJO_CI/$requirements"
+
+    - name: Load legacy netfilter
+      if: inputs.planning != 'true'
+      shell: bash
+      run: |
+        sudo modprobe ip_tables iptable_filter
+        grep -q '^ip_tables ' /proc/modules

@@ -84,6 +84,74 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.decode(result), data)
         self.assertEqual(exchange.decode(self.record(data)), data)
 
+    def test_large_timing_history_and_legacy_records(self):
+        history = {
+            "version": 1,
+            "scripts": {f"module/c{i}/public/test": i / 100 for i in range(6000)},
+            "images": {},
+        }
+        log = self.record(history)
+        self.assertIn(exchange.XZ_MARKER, log)
+        self.assertEqual(exchange.decode(log), history)
+        self.assertLess(len(log), len(json.dumps(history)) // 4)
+
+        legacy = self.record({"scripts": {"m/c/private/solve": 1.25}})
+        self.assertIn(exchange.MARKER, legacy)
+        self.assertEqual(exchange.decode(legacy)["scripts"]["m/c/private/solve"], 1.25)
+
+    def test_repeated_job_ids_and_matching_batch_need_one_read(self):
+        self.plan(1)
+        candidate = job(11)
+        pages = [{"jobs": [candidate]}, {"jobs": [candidate, job(99, caller="Other")]}]
+        record = self.result(1)
+        with patch.object(
+            exchange, "api", side_effect=[json.dumps(pages), record]
+        ) as api:
+            exchange.collect(self.root)
+
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(self.read(1)["generation"], GENERATION)
+
+    def test_wrong_generation_does_not_hide_valid_batch(self):
+        self.plan(1)
+        jobs = [job(10, caller="Other"), job(11)]
+        responses = [self.result(1, generation="different"), self.result(1)]
+        with (
+            patch.object(exchange, "latest_jobs", return_value=jobs),
+            patch.object(exchange, "api", side_effect=responses) as api,
+        ):
+            exchange.collect(self.root)
+
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(self.read(1)["generation"], GENERATION)
+
+    def test_another_image_in_the_same_run_needs_no_log_download(self):
+        self.plan(1)
+        path = self.root / "plan.json"
+        plan = json.loads(path.read_text())
+        plan["details"] = {"1": {"image": "registry/sample:latest"}}
+        path.write_text(json.dumps(plan))
+        other = job(97, caller="Other")
+        other["name"] = "Other / #001 foreign"
+        with (
+            patch.object(exchange, "latest_jobs", return_value=[other, job(3)]),
+            patch.object(exchange, "api", return_value=self.result(1)) as api,
+        ):
+            exchange.collect(self.root)
+            api.assert_called_once_with("jobs/3/steps/9/logs")
+
+    def test_corrupted_step_can_fall_back_to_the_job_log(self):
+        self.plan(1)
+        data = self.result(1, values=list(range(20000)))
+        damaged = data.replace(exchange.XZ_MARKER, exchange.MARKER)
+        with (
+            patch.object(exchange, "latest_jobs", return_value=[job(7)]),
+            patch.object(exchange, "api", side_effect=[damaged, damaged, data]),
+        ):
+            exchange.collect(self.root)
+
+        self.assertEqual(self.read(1)["values"][-1], 19999)
+
     def test_invalid_or_missing_chunks(self):
         log = self.record({"timings": list(range(5000))})
         lines = log.splitlines()
@@ -193,7 +261,10 @@ class ExchangeTests(unittest.TestCase):
             exchange.collect(self.root)
 
         self.assertEqual(self.read(1)["batch"], "1")
-        self.assertEqual(api.call_args.args, ("jobs/5/logs",))
+        self.assertEqual(
+            [call.args[0] for call in api.call_args_list],
+            ["jobs/5/steps/9/logs", "jobs/5/steps/9/logs", "jobs/5/logs"],
+        )
         self.assertEqual(self.sleep.call_count, 4)
 
     def test_skipped_steps_and_unavailable_jobs(self):
@@ -227,8 +298,9 @@ class ExchangeTests(unittest.TestCase):
                 return json.dumps(pages)
             return records[int(path.split("/")[1]) - 1]
 
-        with patch.object(exchange, "api", side_effect=response):
+        with patch.object(exchange, "api", side_effect=response) as api:
             exchange.collect(self.root)
+            self.assertEqual(api.call_count, 257)
 
         for i in range(1, 257):
             self.assertEqual(self.read(i)["batch"], str(i))

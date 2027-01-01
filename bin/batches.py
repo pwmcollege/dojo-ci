@@ -195,8 +195,11 @@ def assigned_tasks(data, batch, tasks):
         tests = {test.identifier: test for test in task.tests}
         if list(tests) != data["scripts"][task.key]:
             raise ValueError(f"[Job {batch}] Tests differ from plan")
-        subset = tuple(tests[name] for name in expected["tests"][task.key])
-        scheduled.append(replace(task, tests=subset))
+        names = expected["tests"][task.key]
+        if names != data["scripts"][task.key]:
+            task = replace(task, tests=tuple(tests[name] for name in names))
+
+        scheduled.append(task)
 
     if test_names(scheduled) != expected["tests"]:
         raise ValueError(f"[Job {batch}] Tests differ from plan")

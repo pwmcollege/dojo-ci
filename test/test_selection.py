@@ -147,7 +147,11 @@ class SelectionTests(unittest.TestCase):
         config.write_text(source + "        isolate: true\n")
         self.assertEqual(self.select(CONFIG_PATH, since=before), ["a/two"])
 
-        for change in ("tests-dir: extra", "runtime: {require-solve: true}"):
+        for change in (
+            "tests-dir: extra",
+            "runtime: {require-solve: true}",
+            "runtime: {engine: cli}",
+        ):
             with self.subTest(change=change):
                 config.write_text(change + "\n" + source)
                 self.assertEqual(self.select(CONFIG_PATH, since=before), self.keys)

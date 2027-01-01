@@ -149,7 +149,19 @@ jobs:
           PLAN_3: ${{ needs.plan.outputs.plan_3 }}
         run: python3 .dojo-ci/bin/transfer.py "$RUNNER_TEMP/dojo-ci-plan" "$BATCH"
 
+      - name: Set up runtime
+        id: runtime
+        uses: ./.dojo-ci/actions/setup-runtime
+        with:
+          batch: ${{ matrix.batch.id }}
+          dependencies: ${{ needs.plan.outputs.dependencies }}
+          dockerhub-username: ${{ secrets.dockerhub-username }}
+          dockerhub-token: ${{ secrets.dockerhub-token }}
+          ghcr-username: ${{ secrets.ghcr-username }}
+          ghcr-token: ${{ secrets.ghcr-token }}
+
       - name: Checkout dojo
+        id: checkout
         uses: actions/checkout@v7
         with:
           path: dojo
@@ -165,16 +177,6 @@ jobs:
           key: ${{ secrets.git-crypt-key }}
           allow-locked: ${{ github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name }}
 
-      - name: Set up runtime
-        id: runtime
-        uses: ./.dojo-ci/actions/setup-runtime
-        with:
-          dependencies: ${{ needs.plan.outputs.dependencies }}
-          dockerhub-username: ${{ secrets.dockerhub-username }}
-          dockerhub-token: ${{ secrets.dockerhub-token }}
-          ghcr-username: ${{ secrets.ghcr-username }}
-          ghcr-token: ${{ secrets.ghcr-token }}
-
       - name: Run tests
         id: run
         uses: ./.dojo-ci/actions/solve
@@ -186,7 +188,8 @@ jobs:
         env:
           GENERATION: ${{ needs.plan.outputs.generation }}
           STAGE: >-
-            ${{ steps.unlock.outcome == 'failure' && 'Unlock'
+            ${{ steps.checkout.outcome == 'failure' && 'Checkout'
+                || steps.unlock.outcome == 'failure' && 'Unlock'
                 || steps.runtime.outcome == 'failure' && 'Runtime setup'
                 || steps.run.outcome == 'failure' && 'Execution'
                 || 'Job setup' }}
@@ -195,6 +198,10 @@ jobs:
           report="$directory/results-$BATCH.json"
 
           if [ ! -f "$report" ]; then
+            if [ -n "${DOJO_CI_IMAGE:-}" ] && [ -f "${DOJO_CI_IMAGE%.json}.log" ]; then
+              cat "${DOJO_CI_IMAGE%.json}.log"
+            fi
+
             mkdir -p "$directory"
             printf '{"generation":"%s","batch":"%s","setup_error":"%s failed"}\n' \
               "$GENERATION" "$BATCH" "$STAGE" > "$report"

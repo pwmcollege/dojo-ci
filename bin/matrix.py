@@ -5,13 +5,18 @@ import math
 import os
 import sys
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import time
 
 from batches import load_plan
+from exchange import read_payload
 from history import write_timings
 from report import Result, TestResult, report
+
+
+def compact(data):
+    return json.dumps(data, default=vars, separators=(",", ":")).encode()
 
 
 @dataclass
@@ -20,27 +25,41 @@ class Checkpoint:
     generation: str
     batch: str
     started: float
-    rows: list[dict] = field(default_factory=list, init=False)
+    count: int = field(default=0, init=False)
+    offset: int = field(default=0, init=False)
 
     def write(self, results, issues, metadata, *, complete=False):
-        # Results are immutable and appended in completion order.
-        self.rows.extend(asdict(result) for result in results[len(self.rows) :])
-
-        data = {
+        identity = {
             "generation": self.generation,
             "batch": self.batch,
             "started": self.started,
-            "finished": time(),
-            "complete": complete,
-            "issues": issues,
-            "metadata": metadata,
-            "results": self.rows,
         }
+        progress = {"finished": time(), "issues": issues, "metadata": metadata}
 
-        # An interrupted job can still publish its last complete checkpoint.
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(data, separators=(",", ":")) + "\n")
-        temporary.replace(self.path)
+        if complete:
+            data = {**identity, **progress, "complete": True, "results": results}
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_bytes(compact(data) + b"\n")
+            temporary.replace(self.path)
+            return
+
+        # Replace only the footer. Each completed row ends at a newline, so
+        # interrupted writes can be recovered without reading the original plan.
+        with self.path.open("r+b" if self.offset else "wb") as stream:
+            if self.offset:
+                stream.seek(self.offset)
+                stream.truncate()
+            else:
+                header = {"complete": False, **identity, "image": metadata.get("image")}
+                stream.write(compact(header)[:-1] + b',"results":[\n')
+
+            for row in results[self.count :]:
+                prefix = b"," if self.count else b""
+                stream.write(prefix + compact(row) + b"\n")
+                self.count += 1
+
+            self.offset = stream.tell()
+            stream.write(b"]," + compact(progress)[1:] + b"\n")
 
 
 def read_result(row, expected_tests):
@@ -90,7 +109,7 @@ def read_result(row, expected_tests):
 
 
 def read_results(path, plan, batch):
-    data = json.loads(path.read_text())
+    data = json.loads(read_payload(path))
 
     if not isinstance(data, dict):
         raise TypeError("Invalid report")
@@ -120,6 +139,8 @@ def read_results(path, plan, batch):
         "disk_bytes",
         "challenges",
         "workers",
+        "worker_hint",
+        "startup_seconds",
     ):
         value = metadata.get(key)
         if value is not None and (

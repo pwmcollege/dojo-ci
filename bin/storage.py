@@ -57,7 +57,9 @@ def used_bytes(before, after):
 def track_storage(metadata, *, pulling=False):
     storage = metadata.get("storage", {})
     before = storage.get("after_cleanup", storage.get("before"))
-    start = before if pulling else storage.get("after_pull", before)
+    start = before
+    if not pulling:
+        start = storage.get("ready") or storage.get("after_pull", before)
 
     if not before or not start or before["device"] != start["device"]:
         yield

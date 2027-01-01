@@ -77,6 +77,7 @@ class Settings(BaseModel):
 
 
 class Runtime(Settings):
+    engine: Literal["auto", "docker", "cli"] = "auto"
     attempts: Attempts = 5
     init_timeout: Count = 30
     test_timeout: Count = 600
@@ -99,6 +100,7 @@ class Scheduler(Settings):
     )
 
     mode: Literal["auto", "classic"] = "auto"
+    objective: Literal["balanced", "speed", "economy"] = "balanced"
     max_parallel: AutoCount = 8
     target_jobs: AutoCount = 0
     challenges_per_job: AutoCount = 0
@@ -139,6 +141,7 @@ class Checkout(Settings):
 
 
 class Cache(Settings):
+    archives: CacheMode = "auto"
     dependencies: CacheMode = "auto"
     images: CacheMode = "auto"
     history: CacheMode = "auto"
@@ -208,7 +211,7 @@ class Config(Settings):
     @classmethod
     def cache_mode(cls, value):
         if value in ("auto", "off"):
-            return Cache(history=value, dependencies=value, images=value)
+            return Cache.model_validate(dict.fromkeys(Cache.model_fields, value))
 
         if isinstance(value, (dict, Cache)):
             return Cache.model_validate(value)

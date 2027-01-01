@@ -464,3 +464,48 @@ class MatrixTests(unittest.TestCase):
         summary = self.publish(expected=1)
         self.assertIn("🟠 No result **3**", summary)
         self.assertIn("Invalid job times", summary)
+
+    def test_worker_measurements_are_validated_before_aggregation(self):
+        self.plan(3)
+        for batch, name in ((1, "startup_seconds"), (2, "worker_hint")):
+            data = self.record(batch)
+            data["metadata"][name] = -1
+            self.rewrite(batch, metadata=data["metadata"])
+
+        self.record(3)
+        summary = self.publish(expected=1)
+        self.assertIn("Invalid job measurement: startup_seconds", summary)
+        self.assertIn("Invalid job measurement: worker_hint", summary)
+        self.assertIn("🟠 No result **2**", summary)
+        self.assertIn("🟢 Solved **1**", summary)
+
+    def test_split_challenge_keeps_retry_timings_by_scope(self):
+        self.public_test("module-1/one")
+        jobs = self.plan(1, "--solve-timeout", "0")
+        self.assertEqual(len(jobs), 2)
+
+        for batch, info in self.data["details"].items():
+            (identifier,) = info["tests"]["module-1/one"]
+            scope, name = identifier.split("/")
+            verdict = "solved" if scope == "private" else "checked"
+            test = {
+                "name": name,
+                "scope": scope,
+                "verdict": verdict,
+                "attempts": 2,
+                "seconds": 12,
+                "details": [
+                    {"verdict": "failed", "init": 2, "script": 5, "reason": "timeout"},
+                    {"verdict": verdict, "init": 1, "script": 4},
+                ],
+            }
+            self.record(int(batch), verdict, tests=[test], attempts=2, seconds=12)
+
+        self.publish()
+        data = json.loads((self.artifacts / "summary.json").read_text())
+        self.assertEqual(data["totals"]["passed"], 1)
+        self.assertEqual(data["totals"]["flaky"], 2)
+        self.assertEqual(data["results"][0]["seconds"], 24)
+        scripts = data["results"][0]["tests"]
+        self.assertEqual([row["scope"] for row in scripts], ["public", "private"])
+        self.assertEqual(scripts[1]["details"][0]["reason"], "timeout")

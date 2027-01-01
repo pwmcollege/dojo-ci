@@ -15,13 +15,14 @@ from affected import affected
 from batches import assigned_tasks, load_plan, write_plan
 from config import Config, load_config
 from history import apply_measurements, read_history
-from images import ImageError, exit_snapshot, inspect_images
+from images import ImageError, exit_snapshot, inspect_images, worker_count
 from manifest import load_specs
 from matrix import Checkpoint
 from plan import Plan, discover_tests, selected_tasks, write_lines
 from report import Result, report
-from runner import Runner, check_runtime, prepare_images, worker_count
+from runner import Runner, check_runtime, prepare_images
 from storage import track_storage
+from workers import QueueBudget
 
 
 def challenge_keys(values):
@@ -57,6 +58,7 @@ def parse_args():
     matrix.add_argument(
         "--isolate", action="append", default=[], metavar="MODULE/CHALLENGE"
     )
+    matrix.add_argument("--objective", choices=("balanced", "speed", "economy"))
     matrix.add_argument("--max-parallel", type=int, help="Concurrent jobs")
     matrix.add_argument("--target-jobs", type=int)
     matrix.add_argument("--challenges-per-job", type=int)
@@ -68,8 +70,9 @@ def parse_args():
     matrix.add_argument("--workflow", action="store_true", help=argparse.SUPPRESS)
 
     run = parser.add_argument_group("execution")
+    run.add_argument("--engine", choices=("auto", "docker", "cli"))
     run.add_argument("--attempts", type=int, help="Max attempts per script")
-    run.add_argument("--workers", type=int, help="Concurrent challenges")
+    run.add_argument("--workers", type=int, help="Concurrent scripts")
     run.add_argument("--init-timeout", type=int, metavar="SECONDS")
     run.add_argument(
         "--timeout", "--test-timeout", dest="test_timeout", type=int, metavar="SECONDS"
@@ -94,6 +97,7 @@ def parse_args():
 def overrides(config, args):
     options = {
         "runtime": (
+            "engine",
             "init_timeout",
             "test_timeout",
             "solve_timeout",
@@ -101,7 +105,13 @@ def overrides(config, args):
             "attempts",
             "require_solve",
         ),
-        "scheduler": ("max_parallel", "target_jobs", "challenges_per_job", "workers"),
+        "scheduler": (
+            "objective",
+            "max_parallel",
+            "target_jobs",
+            "challenges_per_job",
+            "workers",
+        ),
         "storage": ("disk_cleanup", "disk_reserve_gib"),
         "images": ("pull_policy",),
     }
@@ -226,7 +236,38 @@ def prepare_results(directory):
         (directory / name).unlink(missing_ok=True)
 
 
-def execute(args, directory, plan, total, workers, config, checkpoint, probes):
+def job_images(tasks, checkpoint, config, probes, workers):
+    if checkpoint and os.getenv("DOJO_CI_IMAGE"):
+        from warm_image import prepared_image
+
+        prepared = prepared_image(checkpoint, tasks[0].image)
+        if prepared:
+            return [prepared]
+
+    return prepare_images(
+        tasks,
+        pull_policy="always"
+        if config.cache.images == "off"
+        else config.images.pull_policy,
+        disk_cleanup=config.storage.disk_cleanup,
+        disk_reserve_gib=config.storage.disk_reserve_gib,
+        metadata=probes,
+        workers=workers,
+    )
+
+
+def execute(
+    args,
+    directory,
+    plan,
+    total,
+    workers,
+    config,
+    checkpoint,
+    probes,
+    minutes=0,
+    timings=None,
+):
     runtime = config.runtime
     print(f"Max workers: {workers}  Max attempts: {runtime.attempts}")
 
@@ -236,7 +277,8 @@ def execute(args, directory, plan, total, workers, config, checkpoint, probes):
 
     issues = []
     outcomes = []
-    metadata = {"challenges": len(tasks), "workers": min(workers, len(tasks))}
+    scripts = sum(len(task.tests) for task in tasks)
+    metadata = {"challenges": len(tasks), "workers": min(workers, scripts)}
     images = []
     setup_start = time()
 
@@ -245,24 +287,22 @@ def execute(args, directory, plan, total, workers, config, checkpoint, probes):
         setup_start = checkpoint.started
         checkpoint.write(outcomes, issues, metadata)
 
+    engine = None
+    hints = probes.get(tasks[0].image, {}) if tasks else {}
     try:
-        images = prepare_images(
-            tasks,
-            pull_policy="always"
-            if config.cache.images == "off"
-            else config.images.pull_policy,
-            disk_cleanup=config.storage.disk_cleanup,
-            disk_reserve_gib=config.storage.disk_reserve_gib,
-            metadata=probes,
-            workers=workers,
-        )
+        images = job_images(tasks, checkpoint, config, probes, workers)
         references = {image["image"]: image["reference"] for image in images}
         tasks = [replace(task, image=references[task.image]) for task in tasks]
         check_runtime(tasks)
+
+        if tasks and runtime.engine != "cli":
+            from engine import Engine
+
+            engine = Engine.open(runtime.engine, config.cache.archives != "off")
     except ImageError as error:
         metadata.update(error.metadata)
         issues.append(str(error))
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         issues.append(str(error))
 
     if len(images) == 1:
@@ -284,15 +324,35 @@ def execute(args, directory, plan, total, workers, config, checkpoint, probes):
             runtime.attempts,
             runtime.test_timeout,
             runtime.init_timeout,
+            engine=engine,
         )
 
-        with track_storage(metadata):
-            for result in runner.run(tasks, workers):
-                outcomes.append(result)
+        metadata["engine"] = "docker" if engine else "cli"
+        if tasks:
+            print(f"Engine  {metadata['engine']}")
 
-                if checkpoint:
-                    metadata["execution_seconds"] = round(monotonic() - started, 3)
-                    checkpoint.write(outcomes, issues, metadata)
+        budget = QueueBudget.for_job(
+            tasks, config, workers, minutes, time() - setup_start
+        )
+        try:
+            with track_storage(metadata):
+                for result in runner.run(
+                    tasks,
+                    workers,
+                    adaptive=not config.scheduler.workers,
+                    history=hints,
+                    timings=timings,
+                    metadata=metadata,
+                    budget=budget,
+                ):
+                    outcomes.append(result)
+
+                    if checkpoint:
+                        metadata["execution_seconds"] = round(monotonic() - started, 3)
+                        checkpoint.write(outcomes, issues, metadata)
+        finally:
+            if engine:
+                engine.close()
 
     metadata["execution_seconds"] = round(monotonic() - started, 3)
     outcomes.extend(Result(key, "untested") for key in plan.untested)
@@ -378,6 +438,7 @@ def main():
     directory = args.results or args.dojo.parent / "dojo-ci-results"
     directory.mkdir(parents=True, exist_ok=True)
     checkpoint = None
+    minutes = 0
     probes = {}
 
     if not args.plan_only:
@@ -395,6 +456,7 @@ def main():
 
         config = overrides(planned, args)
         selected = data["batches"][batch]
+        minutes = data["details"][batch]["timeout"]
         probes = data["images"]
         output = directory / f"results-{batch}.json"
         output.unlink(missing_ok=True)
@@ -426,6 +488,9 @@ def main():
 
     if checkpoint:
         plan.runnable = assigned_tasks(data, batch, plan.runnable)
+        timings = data.get("history", {})
+    else:
+        timings = read_history(args.history) if config.cache.history != "off" else {}
 
     write_lines(directory / "specs.jsonl", map(json.dumps, specs.values()))
     write_lines(directory / "selected.txt", selected)
@@ -439,7 +504,16 @@ def main():
         return 0
 
     return execute(
-        args, directory, plan, len(specs), workers, config, checkpoint, probes
+        args,
+        directory,
+        plan,
+        len(specs),
+        workers,
+        config,
+        checkpoint,
+        probes,
+        minutes,
+        timings,
     )
 
 

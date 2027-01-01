@@ -23,8 +23,7 @@ def plan_outputs(data, matrix):
     available = min(CHUNKS * CHUNK_SIZE, 500_000 - len(jobs))
     encoded = encode_plan(data)
 
-    # The schedule already accounts for previous runs. Only the next run
-    # needs the old measurements carried forward by the summary.
+    # Keep assignments intact if the runner must dispatch without history.
     if len(encoded) > available and data.get("history"):
         print("WARNING  Dropping timing history to fit the GitHub job output limit")
         encoded = encode_plan({**data, "history": {}})

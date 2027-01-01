@@ -343,6 +343,58 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("matrix", outputs)
         self.assertFalse(self.plan.exists())
 
+    def test_image_preparation_overlaps_runtime_and_checkout(self):
+        jobs = self.workflow["jobs"]
+        steps = {step["name"]: step for step in jobs["test"]["steps"]}
+        order = list(steps)
+
+        self.assertLess(order.index("Read assignment"), order.index("Set up runtime"))
+        self.assertLess(order.index("Set up runtime"), order.index("Checkout dojo"))
+        self.assertLess(order.index("Unlock private tests"), order.index("Run tests"))
+
+        batch = steps["Set up runtime"]["with"]["batch"]
+        self.assertEqual(batch, "${{ matrix.batch.id }}")
+
+        action = yaml.safe_load((REPO / "actions/setup-runtime/action.yml").read_text())
+        runtime = action["runs"]["steps"]
+        names = [step.get("name") for step in runtime]
+        prepare = names.index("Prepare image")
+        self.assertLess(names.index("Sign in to GHCR"), prepare)
+        self.assertLess(names.index("Sign in to Docker Hub"), prepare)
+        self.assertLess(prepare, names.index("Install dependencies"))
+        self.assertIn("inputs.planning != 'true'", runtime[prepare]["if"])
+        self.assertIn("inputs.batch != ''", runtime[prepare]["if"])
+
+    def test_planner_installs_only_planning_dependencies(self):
+        action = yaml.safe_load((REPO / "actions/setup-runtime/action.yml").read_text())
+        install = next(
+            step
+            for step in action["runs"]["steps"]
+            if step.get("name") == "Install dependencies"
+        )
+        python = self.root / "python"
+        python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        python.chmod(0o755)
+
+        for planning, expected in (
+            ("true", "requirements-plan.txt"),
+            ("false", "requirements.txt"),
+        ):
+            with self.subTest(planning=planning):
+                output = subprocess.check_output(
+                    ["bash", "-eu", "-c", install["run"]],
+                    env={
+                        "PATH": f"{self.root}:{os.environ['PATH']}",
+                        "PLANNING": planning,
+                        "DEPENDENCIES": "off",
+                        "DOJO_CI": str(REPO),
+                    },
+                    text=True,
+                )
+
+                self.assertEqual(output.splitlines()[-1], str(REPO / expected))
+                self.assertTrue((REPO / expected).is_file())
+
     def test_reusable_workflow_contract(self):
         self.assertEqual(list(self.workflow["on"]), ["workflow_call"])
         jobs = self.workflow["jobs"]
