@@ -32,7 +32,7 @@ if boot basics plain-server "$image" false "$work/wrong-port" -; then
 fi
 
 # Missing runtime options
-if boot isolated netns-guard "$image" false \
+if TEST_TIMEOUT=10 boot isolated netns-guard "$image" false \
      "$dojo/tests/private/isolated/netns-guard/solve" -; then
   echo "Unexpected pass: missing runtime options" >&2
   fail=1

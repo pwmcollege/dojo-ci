@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from heapq import heappop, heappush
-from math import ceil
+from math import ceil, inf
 from typing import TYPE_CHECKING
+
+if __package__:
+    from . import forecast
+else:
+    import forecast
 
 if TYPE_CHECKING:
     from plan import Task
 
 MATRIX_LIMIT = 256
 TESTS_PER_JOB = 32
+HOSTED_MINUTES = 360
+OVERHEAD_MINUTES = 10
 
 
 def task_order(task):
@@ -25,24 +32,30 @@ def group_order(tasks):
     return image, preflight, key
 
 
-def group_tasks(tasks, isolate, budget):
+def group_tasks(tasks, isolate, budget, parts=None):
     required = defaultdict(list)
 
     for task in tasks:
         if task.tests:
             separate = task.key if task.key in isolate else ""
-            required[task.image, separate].append(task)
+            part = parts[task] if parts else 0
+            required[task.image, separate, part].append(task)
 
     if len(required) > MATRIX_LIMIT:
-        images = len({image for image, _ in required})
+        images = len({image for image, _, _ in required})
 
         if images > MATRIX_LIMIT:
             raise ValueError(
                 f"{images} runnable images exceed the {MATRIX_LIMIT}-job matrix limit"
             )
 
+        reason = (
+            "Workload partitioning"
+            if parts and any(i or unbounded for i, unbounded in parts.values())
+            else "Isolation"
+        )
         raise ValueError(
-            f"Isolation requires {len(required)} jobs for {images} images "
+            f"{reason} requires {len(required)} jobs for {images} images "
             f"(matrix limit {MATRIX_LIMIT})"
         )
 
@@ -136,6 +149,10 @@ def schedule(tasks, *, isolate=(), target_jobs=0, challenges_per_job=0):
 
     budget = min(target_jobs or MATRIX_LIMIT, MATRIX_LIMIT)
     groups = group_tasks(tasks, set(isolate), budget)
+    return classic_schedule(groups, budget, target_jobs, challenges_per_job)
+
+
+def classic_schedule(groups, budget, target_jobs, challenges_per_job):
     pools = [size_pool(group, target_jobs, challenges_per_job) for group in groups]
 
     # Equal priorities keep the original image and setup order.
@@ -161,12 +178,211 @@ def estimate_minutes(tasks, *, workers, attempts, init_timeout, test_timeout):
     if workers < 1:
         raise ValueError("Expected a positive worker count")
 
-    loads = [0] * min(workers, len(tasks))
+    if not init_timeout or not test_timeout:
+        return 0
+
+    counts = [len(task.tests) for task in tasks]
+    seconds = (
+        forecast.completion(counts, workers) * attempts * (init_timeout + test_timeout)
+    )
+
+    return minutes(seconds)
+
+
+def minutes(seconds):
+    return max(60, ceil(seconds / 60) + OVERHEAD_MINUTES)
+
+
+def script_seconds(task, test, config):
+    init = test.init_timeout
+    timeout = test.timeout
+    attempts = test.attempts
+
+    if None in (init, timeout, attempts):
+        policy = config.for_script(task.key, test.path.name)
+        init = init if init is not None else policy.init_timeout
+        timeout = timeout if timeout is not None else policy.timeout
+        attempts = attempts if attempts is not None else policy.attempts
+
+    return attempts * (init + timeout) if init and timeout else 0
+
+
+def budget_minutes(tasks, config, workers, hosted=True):
+    requested = config.runtime.timeout_minutes
+
+    if requested == 0:
+        return 0
+
+    if workers < 1:
+        raise ValueError("Expected a positive worker count")
+
+    durations = []
 
     for task in tasks:
-        earliest = heappop(loads)
-        heappush(loads, earliest + len(task.tests))
+        budgets = [script_seconds(task, test, config) for test in task.tests]
+        if 0 in budgets:
+            return 0 if requested == "auto" else requested
 
-    seconds = max(loads, default=0) * attempts * (init_timeout + test_timeout)
+        durations.append(sum(budgets))
 
-    return max(60, ceil(seconds / 60) + 10)
+    estimate = minutes(forecast.completion(durations, workers))
+    if requested != "auto":
+        if estimate > requested:
+            print(f"Estimated budget {estimate}m  Timeout {requested}m")
+        return requested
+
+    if hosted and estimate > HOSTED_MINUTES:
+        raise ValueError(f"Estimated budget {estimate}m exceeds {HOSTED_MINUTES}m")
+
+    return estimate
+
+
+def split_challenge(task, config, limit):
+    scripts = []
+    seconds = 0
+    unbounded = []
+
+    for test in task.tests:
+        budget = script_seconds(task, test, config)
+
+        if not budget:
+            unbounded.append(test)
+            continue
+
+        if budget > limit:
+            attempts = (
+                test.attempts or config.for_script(task.key, test.path.name).attempts
+            )
+            maximum = limit // (budget // attempts)
+            raise ValueError(
+                f"{task.key}/{test.identifier} needs {minutes(budget)}m "
+                f"(hosted limit {HOSTED_MINUTES}m, maximum {maximum} full attempts)"
+            )
+
+        if seconds + budget > limit:
+            yield replace(task, tests=tuple(scripts)), seconds
+            scripts = []
+            seconds = 0
+
+        scripts.append(test)
+        seconds += budget
+
+    if scripts:
+        yield replace(task, tests=tuple(scripts)), seconds
+
+    # An uncapped script must not consume a sibling's entire job budget.
+    for test in unbounded:
+        yield replace(task, tests=(test,)), 0
+
+
+def fit_jobs(jobs, budgets, workers, limit):
+    for job in jobs:
+        slots = [0] * min(workers, len(job))
+        batch = []
+
+        for task in job:
+            if slots[0] + budgets[task] > limit:
+                yield batch
+                slots = [0] * min(workers, len(job))
+                batch = []
+
+            first = heappop(slots)
+            heappush(slots, first + budgets[task])
+            batch.append(task)
+
+        yield batch
+
+
+def allocate(
+    tasks,
+    *,
+    config,
+    workers,
+    isolate=(),
+    history=None,
+    images=None,
+    hosted=True,
+    explain=False,
+):
+    if workers < 1:
+        raise ValueError("Expected a positive worker count")
+
+    settings = config.scheduler
+    limit = (HOSTED_MINUTES - OVERHEAD_MINUTES) * 60 if hosted else inf
+    isolated = set(isolate)
+    parts = {}
+    budgets = {}
+
+    for task in tasks:
+        if config.modules and config.isolated(task.key):
+            isolated.add(task.key)
+
+        counts = {True: 0, False: 0}
+        for index, (part, budget) in enumerate(split_challenge(task, config, limit)):
+            unbounded = budget == 0
+            budgets[part] = budget
+            parts[part] = (counts[unbounded], unbounded)
+            counts[unbounded] += 1
+
+            if explain and index:
+                print(f"Split {task.key}  Part {index + 1}  Tests {len(part.tests)}")
+
+    if not parts:
+        return []
+
+    target = settings.target_jobs
+    size = settings.challenges_per_job
+    slots = min(target or MATRIX_LIMIT, MATRIX_LIMIT)
+    groups = group_tasks(parts, isolated, slots, parts)
+    classic = classic_schedule(groups, slots, target, size)
+    fitted = list(fit_jobs(classic, budgets, workers, limit))
+
+    manual = settings.mode == "classic" or target or size
+    if manual and len(fitted) <= MATRIX_LIMIT:
+        if explain:
+            print(f"Classic allocation  Jobs {len(fitted)}  Workers {workers}")
+
+        return fitted
+
+    model = forecast.Forecast(workers, budgets, history or {}, images or {})
+    baseline = None
+
+    if len(fitted) <= MATRIX_LIMIT:
+        baseline = forecast.evaluate(
+            [model.job(job) for job in fitted], settings.max_parallel
+        )
+
+    # A single image should keep its useful first wave even when pulls are costly.
+    floor = 1
+    if len(model.startup) == 1:
+        floor = min(len(classic), settings.max_parallel)
+
+    options = list(
+        forecast.candidates(groups, model, settings, floor, limit, MATRIX_LIMIT)
+    )
+
+    if baseline:
+        options.append(baseline)
+
+    if not options:
+        # Under matrix pressure, optional runtime splits yield to mandatory jobs.
+        required = group_tasks(parts, isolated, 0, parts)
+        options.extend(
+            forecast.candidates(required, model, settings, 1, limit, MATRIX_LIMIT)
+        )
+
+    if not options:
+        raise ValueError(
+            f"Execution budgets exceed the {MATRIX_LIMIT}-job matrix limit"
+        )
+
+    best = forecast.choose(options, baseline, settings.tolerance_percent)
+
+    if explain:
+        print(
+            f"Schedules {len(options)}  Jobs {len(best.jobs)}  Parallel {settings.max_parallel}  "
+            f"Estimated {best.elapsed:.1f}s  Runner time {best.runner_seconds:.1f}s  "
+            f"Known downloads {best.download / forecast.GIB:.2f} GiB"
+        )
+
+    return [job.tasks for job in best.jobs]

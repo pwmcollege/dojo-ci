@@ -94,7 +94,7 @@ class WorkflowTests(unittest.TestCase):
             for name, spec in self.inputs.items()
         }
         defaults.update(
-            SINCE="", HAS_KEY="false", ALLOW_LOCKED="true", DISK_CLEANUP="never"
+            SINCE="", HAS_KEY="false", ALLOW_LOCKED="true", GITHUB_ACTIONS="false"
         )
         defaults.update(settings)
 
@@ -271,19 +271,23 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(requests, [])
 
+    def configure(self, settings):
+        path = self.root / ".github/dojo-ci/config.yml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(settings))
+
     def test_explicit_scope_and_isolation(self):
         self.fixture()
+        self.configure({"modules": {"module-1": {"isolate": True}}})
         outputs = self.generate(
             ONLY="module-0/one\nmodule-1/one  module-0/one",
-            ISOLATE="module-1/one module-2/one",
-            TIMEOUT_MINUTES="0",
             SINCE="ignored",
         )
 
         jobs = json.loads(outputs["matrix"])
         plan = json.loads(self.plan.read_text())
 
-        self.assertEqual(outputs["prefix"], "dojo-ci-data-2")
+        self.assertEqual(outputs["generation"], plan["generation"])
         self.assertEqual(plan["total"], 3)
         self.assertEqual(plan["selected"], ["module-0/one", "module-1/one"])
         self.assertEqual(len(jobs), 2)
@@ -291,8 +295,11 @@ class WorkflowTests(unittest.TestCase):
 
     def test_one_image_exceeds_concurrency(self):
         self.fixture(count=257)
-        jobs = json.loads(self.generate(MAX_PARALLEL="8")["matrix"])
-        self.assertEqual(len(jobs), 9)
+        self.configure({"scheduler": {"max-parallel": 8, "target-jobs": 20}})
+        output = self.generate()
+        jobs = json.loads(output["matrix"])
+        self.assertEqual(len(jobs), 20)
+        self.assertEqual(output["parallel"], "8")
 
         plan = json.loads(self.plan.read_text())
         self.assertEqual(sum(map(len, plan["batches"].values())), 257)
@@ -301,18 +308,24 @@ class WorkflowTests(unittest.TestCase):
     def test_invalid_scheduling_options(self):
         self.fixture()
         cases = [
-            ({"MAX_PARALLEL": "-1"}, 2),
-            ({"TARGET_JOBS": "1.5"}, 2),
-            ({"TARGET_JOBS": "2", "CHALLENGES_PER_JOB": "1"}, 1),
-            ({"ISOLATE": "missing/key"}, 1),
-            ({"ONLY": "missing/key"}, 1),
-            ({"DISK_RESERVE_GIB": "-1"}, 2),
+            {"scheduler": {"max-parallel": -1}},
+            {"scheduler": {"target-jobs": 1.5}},
+            {"scheduler": {"target-jobs": 2, "challenges-per-job": 1}},
+            {"modules": {"missing": {"isolate": True}}},
+            {"storage": {"disk-reserve-gib": -1}},
         ]
 
-        for settings, status in cases:
+        for settings in cases:
             with self.subTest(settings=settings):
-                self.generate(expected=status, **settings)
+                self.configure(settings)
+                outputs = self.generate(expected=1)
+                self.assertIn("config.yml", outputs["error"])
                 self.assertFalse(self.plan.exists())
+
+        self.configure({})
+        self.assertIn(
+            "Unknown challenge", self.generate(expected=1, ONLY="missing/key")["error"]
+        )
 
     def test_more_than_256_images_fails_before_dispatch(self):
         challenges = [{"id": f"c{i}", "image": f"example:{i}"} for i in range(257)]
@@ -344,17 +357,29 @@ class WorkflowTests(unittest.TestCase):
         test = jobs["test"]
         self.assertEqual(test["strategy"]["fail-fast"], "false")
         self.assertEqual(
-            test["strategy"]["max-parallel"], "${{ inputs.max-parallel || 8 }}"
+            test["strategy"]["max-parallel"],
+            "${{ fromJSON(needs.plan.outputs.parallel) }}",
         )
-        self.assertEqual(test["timeout-minutes"], "${{ matrix.batch.timeout }}")
+        self.assertEqual(test["timeout-minutes"], "${{ matrix.batch.timeout || 360 }}")
+        self.assertEqual(set(self.inputs), {"mode", "base-ref", "only"})
+        self.assertEqual(self.workflow["permissions"]["actions"], "read")
 
         for job in jobs.values():
-            self.assertEqual(job["runs-on"], "${{ inputs.runner }}")
-            for step in job["steps"]:
-                if step.get("uses", "").startswith("actions/upload-artifact@"):
-                    self.assertEqual(
-                        step["with"]["retention-days"], "${{ inputs.retention-days }}"
-                    )
+            self.assertEqual(job["runs-on"], "ubuntu-latest")
+
+        sources = [
+            REPO / ".github/workflows/solve.yml",
+            *(REPO / "actions").glob("*/action.yml"),
+        ]
+        for path in sources:
+            text = path.read_text()
+            for forbidden in (
+                "upload-artifact",
+                "download-artifact",
+                "actions/cache",
+                "retention-days",
+            ):
+                self.assertNotIn(forbidden, text)
 
         documentation = (REPO / "README.md").read_text()
 

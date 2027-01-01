@@ -1,148 +1,135 @@
 # Consumer setup
 
+Start with [the reusable workflow](../README.md#usage) in
+`.github/workflows/solve.yml`. The caller controls when the workflow runs.
+Use `.github/dojo-ci/config.yml` for repository settings.
+
+## Upgrading from v1.3
+
+The v1.4 workflow accepts three selection inputs. Keep `mode`, `base-ref`
+and `only` under `jobs.solve.with` if you use them. Move persistent options
+to the config file and give the caller `actions: read` and `contents: read`.
+
+| Previous input | Configuration |
+| --- | --- |
+| `tests-dir` | `tests-dir`. Omit it for both default locations |
+| `attempts`, `init-timeout`, `test-timeout` | Same keys under `runtime` |
+| `require-solve` | `runtime.require-solve` |
+| `timeout-minutes: 0` | Remove for automatic estimates |
+| `max-parallel`, `workers` | Same keys under `scheduler` |
+| `target-jobs`, `challenges-per-job` | Same keys under `scheduler` |
+| `isolate` | Set `isolate: true` on each module or challenge |
+| `pull-policy` | `images.pull-policy` |
+| `disk-cleanup`, `disk-reserve-gib` | Same keys under `storage` |
+| `free-disk-space: true` | `storage.disk-cleanup: always` |
+| `summary-mode` | `summary.mode` |
+| `retention-days` | Remove. The workflow uploads no artifacts |
+| `runner`, `python-version`, `dojo-ci-ref` | Remove |
+
+Use numbers and booleans in `config.yml` instead of quoted strings.
+A numeric `timeout-minutes: 0` now leaves the job deadline to GitHub.
+The workflow uses `ubuntu-latest`, Python `3.x` and scripts from the
+reusable workflow revision.
+
+Check which revision `@v1` resolves to before migrating an existing caller.
+
 ## Test layout
 
+Both `tests/` and `.github/tests/` are searched by default. Public and
+private scripts can live in separate roots. For example, a challenge can
+have a public check, a private check and two solutions.
+
 ```text
-tests/private/<module>/<challenge>/solve
-tests/private/<module>/<challenge>/solve_*
-tests/public/<module>/<challenge>/test
-tests/public/<module>/<challenge>/test_*
+tests/public/basics/plain-server/test
+.github/tests/private/basics/plain-server/test
+.github/tests/private/basics/plain-server/solve
+.github/tests/private/basics/plain-server/solve_slow
 ```
 
-Tests run as UID 1000 from `/home/hacker`. Each file requires a shebang.
-Symlinks support shared tests. Challenge directories ship to students in full,
-including dotfiles. Test files belong outside those directories.
+Each script needs a shebang. Scripts run as UID 1000 in `/home/hacker`.
+Discovery orders public tests, private tests and private solves by group,
+then by filename. The planner can split independent scripts into separate
+jobs for long timeouts. A script must work in a fresh container.
 
-| Test | Pass condition |
-| --- | --- |
-| Private | Flag in output |
-| Public | Exit 0 and no flag in output |
+Shared scripts can use symlinks. Keep tests outside challenge directories,
+which ship to students in full, including dotfiles.
 
-The default test root is `tests`. A custom `tests-dir` requires a matching
-git-crypt path in `.gitattributes`.
+### Private tests
 
-## Private tests
+For a new git-crypt setup, initialize it in the dojo repository. Add rules
+for the private directories you use.
 
 ```bash
 git-crypt init
-printf '\ntests/private/** filter=git-crypt diff=git-crypt -text\n' >> .gitattributes
 ```
 
-The leading newline separates existing rules. The `-text` attribute disables
-line-ending conversion for encrypted files.
+```gitattributes
+tests/private/** filter=git-crypt diff=git-crypt -text
+.github/tests/private/** filter=git-crypt diff=git-crypt -text
+```
 
-For repositories that ignore dot-directories, include `.git-crypt/` explicitly.
+Put those rules in `.gitattributes`. The `-text` attribute disables line
+ending conversion for encrypted files. If the repository ignores hidden
+directories, include `.git-crypt/` explicitly. Check the encrypted file
+list with `git crypt status -e`.
+
+### Repository secret
+
+Set `GIT_CRYPT_KEY` to the base64-encoded git-crypt key. Run this command
+from the dojo repository with the GitHub CLI authenticated.
 
 ```bash
-printf '!.git-crypt/\n' >> .gitignore
+git-crypt export-key - | base64 | tr -d '\n' | gh secret set GIT_CRYPT_KEY
 ```
 
-Only private tests should appear in the encrypted file list.
-
-```bash
-git crypt status -e
-```
-
-## Repository secret
-
-`GIT_CRYPT_KEY` contains the base64-encoded repository key. It decrypts all
-files tracked by git-crypt.
-
-```bash
-git-crypt export-key /tmp/dojo.key
-base64 < /tmp/dojo.key | tr -d '\n' | gh secret set GIT_CRYPT_KEY --repo OWNER/DOJO
-shred -u /tmp/dojo.key
-```
-
-For local access through GPG, use `git-crypt add-gpg-user <fingerprint>`.
-
-## Workflow
-
-Create `.github/workflows/solve.yml` in the dojo repository.
-
-```yaml
-name: solve
-
-on:
-  pull_request:
-  push:
-    branches-ignore: [main]
-
-permissions:
-  actions: read
-  contents: read
-
-concurrency:
-  group: solve-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
-
-jobs:
-  solve:
-    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
-    secrets:
-      git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-```
-
-The default revision for actions and scripts is the workflow commit.
-`dojo-ci-ref` overrides that revision for all jobs.
+Pass this secret as `git-crypt-key` in the caller. Fork pull requests
+without a key skip locked private scripts. Public scripts can still run.
+With `runtime.require-solve: true`, a selected challenge without a runnable
+solve fails coverage, even when every check passes.
 
 ## Selection
 
-The planner validates the full manifest before selecting challenges.
-The first matching row determines scope.
+The first matching row determines which challenges run.
 
 | Condition | Selection |
 | --- | --- |
-| Nonempty `only` | Listed challenge IDs, duplicates removed |
+| `only` | Listed `module/challenge` IDs, duplicates removed |
 | `mode: all` | Full suite |
-| Explicit `base-ref` in `auto` mode | Changes since the supplied ref |
+| Explicit `base-ref` | Changes since the supplied ref |
 | Pull request | Changes since the base commit |
-| Branch push | Changes since the last successful push run of this workflow on the same branch |
+| Branch push | Last successful push for this workflow and branch |
 | No usable base | Full suite |
 
-The planner reads [workflow runs](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow)
-in the calling repository. It uses the caller's token permissions. Private
-repositories need `actions: read` for run history and `contents: read` for checkout.
+The planner reads the caller's
+[workflow runs](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow).
+Failed or canceled pushes leave the comparison commit unchanged. Manual
+runs, scheduled runs and pull requests never advance it. A rerun considers
+only earlier run numbers. If there is no usable successful push in the
+branch history, the planner selects the full suite.
 
-Failed or canceled pushes leave the comparison commit unchanged. Manual runs,
-scheduled runs and pull requests never advance it. A rerun considers only
-earlier run numbers. If the lookup fails, no push has succeeded yet, or the
-commit is no longer in the branch history, the planner selects the full suite.
+An unknown challenge ID or an unresolved explicit `base-ref` fails planning.
+Changing `dojo.yml` selects the full suite. Changing `module.yml` selects
+that module. Changes to shared files and symlink targets select dependent
+challenges. Changes to effective runtime settings select the affected
+challenges. Changing only the summary presentation requires no test jobs.
 
-Unknown challenge IDs and an unresolved explicit `base-ref` fail planning.
-Shared test files and symlink targets select dependent challenges.
-The summary denominator includes every challenge in the manifest.
+### Manual and scheduled runs
 
-Fork pull requests without the key skip locked private tests. Challenges
-with public tests remain runnable. `require-solve: "true"` requires a usable
-private test for each selected challenge, including selections that produce
-no test jobs.
-
-## Manual and scheduled runs
-
-Configure triggers in the caller. The reusable workflow accepts
-`workflow_call` only. This caller adds **Run workflow** and a daily full
-run at 02:00 UTC on the [default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+The reusable workflow supports `workflow_call`. This caller adds a daily
+full run at 02:00 UTC and a manual selection field.
 
 ```yaml
 name: solve
 
 on:
-  pull_request:
-  push:
-    branches-ignore: [main]
   schedule:
-    - cron: '0 2 * * *'
+    - cron: "0 2 * * *"
+
   workflow_dispatch:
     inputs:
       only:
         description: Challenge IDs
         type: string
-        default: ''
-      max-parallel:
-        description: Concurrent jobs
-        type: number
-        default: 0
 
 permissions:
   actions: read
@@ -152,200 +139,262 @@ jobs:
   solve:
     uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
     with:
-      mode: ${{ github.event_name == 'schedule' && 'all' || 'auto' }}
+      mode: all
       only: ${{ inputs.only || '' }}
-      max-parallel: ${{ inputs.max-parallel || 0 }}
     secrets:
       git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
 
-For a manual subset, enter space-separated IDs such as
-`basics/plain-server basics/shared-server`. Leave the field empty to run
-the full suite on a manual dispatch without a comparison ref.
+Enter space-separated IDs such as `basics/plain-server basics/shared-server`
+for a subset. Leave the field empty for the full suite.
 
-## Required check
+## Configuration
 
-Use `solve / challenges` as the required status check for the caller above.
-The final job collects all matrix results. Individual test job names vary
-with the effective image and batch assignment.
+The [JSON Schema](../schema/config.schema.json) describes the settings in
+`.github/dojo-ci/config.yml`. Use `./bin/solve.sh /path/to/dojo --validate`
+from a dojo-ci checkout to check configuration and manifest references.
 
-For pull-request-only branches, deployment can run on push to `main`
-after the required check passes. Ruleset bypass permissions determine
-whether administrators can skip the check.
+### Test directories and manifests
 
-## Runner allocation
-
-Each job runs one effective image. A challenge-level image overrides the
-module image, which overrides the dojo image. Different tags, digests and
-registries stay separate. Multiple modules can share a job.
-
-1. Reserve one job per selected runnable ID in `isolate` and one per remaining
-   image. A known ID outside the selection adds no work.
-2. When slots permit, split challenges with different runtime checks and
-   give each challenge with at least 32 scripts its own job.
-3. Size the remaining groups by test count, targeting 32 scripts per job.
-   Place larger suites first and balance the script totals across batches.
-   Tests and retries for one challenge stay together.
-
-### Manual job count
-
-Use `target-jobs` for a desired total. This example requests 20 jobs and
-up to 12 simultaneous runners. The two listed challenges each get a
-dedicated runner when selected and runnable.
+`tests-dir` accepts a path or a list. A custom value replaces the default
+search roots. Include both defaults explicitly to add a third location.
 
 ```yaml
-with:
-  target-jobs: 20
-  max-parallel: 12
-  isolate: |
-    basics/plain-server
-    basics/shared-server
+tests-dir:
+  - tests
+  - .github/tests
+  - additional-tests
 ```
 
-The total adapts to the selection. For 20 distinct images, a request for
-four jobs still produces at least 20 jobs. Set `max-parallel: 4` to run up
-to four at once. An isolated challenge with no eligible tests appears as
-⚪ No test and consumes no runner.
+By default, `manifest.mode` is `strict`. IDs in `module.yml` and
+`challenge.yml` must match their parent entries. In `compat` mode, a legacy
+ID that conflicts with no sibling produces a warning and the parent ID
+wins. Invalid fields and ambiguous IDs still fail validation.
 
-### Manual batch size
+### Runtime
 
-Use `challenges-per-job` to size groups by challenge count. A larger batch
-can reduce repeated image pulls. This example splits 640 single-test
-challenges on one image with identical runtime settings into ten jobs.
+| Key under `runtime` | Default | Unit or behavior |
+| --- | --- | --- |
+| `attempts` | `5` | Maximum attempts per script |
+| `init-timeout` | `30` | Seconds per initialization |
+| `test-timeout` | `600` | Seconds per test attempt |
+| `solve-timeout` | Inherit `test-timeout` | Seconds per solve attempt |
+| `timeout-minutes` | `auto` | Job budget in minutes |
+| `require-solve` | `false` | Require one runnable solve per challenge |
+
+Module and challenge settings override the corresponding repository
+defaults. Both accept `attempts`, `init-timeout`, `test-timeout`,
+`solve-timeout` and `isolate`. A challenge can also override individual
+scripts in `tests` and `solves` by filename. Each script accepts `timeout`,
+`init-timeout` and `attempts`. A `tests` entry applies to both public and
+private checks with that name.
 
 ```yaml
-with:
-  challenges-per-job: 64
-  workers: 4
-  disk-cleanup: auto
+runtime:
+  solve-timeout: 1800
+
+modules:
+  basics:
+    init-timeout: 45
+
+    challenges:
+      plain-server:
+        isolate: true
+
+        tests:
+          test:
+            timeout: 90
+
+        solves:
+          solve_slow:
+            timeout: 3600
+            attempts: 2
+```
+
+Here `basics/plain-server` gets a dedicated job. Its `solve` script
+inherits 1,800 seconds, while `solve_slow` gets 3,600 seconds and two
+attempts. Both scripts get 45 seconds for initialization per attempt.
+
+### Timeouts
+
+Set an initialization or script timeout to `0` to remove that timer. For
+example, this leaves ordinary tests at ten minutes and lets solves run
+until they finish or GitHub stops the job.
+
+```yaml
+runtime:
+  solve-timeout: 0
   timeout-minutes: 0
 ```
 
-Setting positive values for both sizing inputs fails planning. Leave
-both at zero for automatic sizing. Use `--plan-only` to preview assignments
-locally before changing the caller.
+| `runtime.timeout-minutes` | Behavior |
+| --- | --- |
+| `auto` | Estimate each job's budget. Defer to GitHub for an uncapped stage |
+| `0` | Use GitHub's job limit |
+| Positive integer | Use that many minutes for each test job |
 
-### Job and worker limits
+Automatic budgeting counts every permitted initialization and script
+attempt, distributes the work among available workers, then adds ten
+minutes for overhead. The minimum estimate is 60 minutes.
 
-The [GitHub matrix limit](https://docs.github.com/en/actions/reference/limits)
-is 256 jobs. If the requested batches exceed that limit, the planner gives
-remaining slots to the busiest groups. The target batch size can increase.
-If distinct images and explicit isolation already require more than 256
-jobs, planning fails before dispatch.
+A 60-minute solve with five attempts and 30 seconds of initialization
+per attempt has a 313-minute budget. One additional ten-minute test with
+the same retry policy would bring the total to 365 minutes. The planner
+can place the scripts in separate jobs and combine their results.
 
-`max-parallel: 0` allows up to eight simultaneous test jobs. Available
-runner capacity can reduce that number. Higher values allow more jobs to
-start at once. Changing `max-parallel` preserves all job assignments.
-
-Each runner uses four workers per available CPU, up to 16, when
-`workers: 0`. Set a positive `workers` value to override that count.
-
-## Timeout estimates
-
-The default job timeout is 60 minutes. Each test gets up to five attempts
-with separate 30-second initialization and 600-second execution timeouts.
-A passing test stays complete when another test retries.
-
-Set `timeout-minutes: 0` for per-batch estimates. The planner uses `workers`
-or estimates the worker count from its own CPU allocation. It assigns each
-challenge to the earliest available worker, budgets for all attempts, then
-adds ten minutes for setup and uploads. Planning and summary jobs retain
-their 60-minute timeouts.
-
-For 32 single-test challenges and 16 workers, two rounds of five attempts
-at 630 seconds each give a 105-minute execution budget. The resulting job
-timeout is 115 minutes. The minimum estimate is 60 minutes.
 [GitHub-hosted runners](https://docs.github.com/en/actions/reference/limits)
-allow up to six hours per job.
+allow six hours per job. If a single bounded script's attempts cannot fit,
+planning reports the script and how many attempts would fit. Set the
+desired retry count explicitly.
 
-Use a positive `timeout-minutes` for a fixed timeout. To change the test
-budgets independently, use the string inputs below.
+### Runner allocation
+
+Each job uses one image. Challenges with the same image can share a job
+across modules. A large group can span multiple jobs. The scheduler weighs
+image pulls, setup, available workers, past execution times and queueing.
+
+| Key under `scheduler` | Default | Behavior |
+| --- | --- | --- |
+| `mode` | `auto` | Compare allocations or use `classic` for script counts |
+| `max-parallel` | `8` | Concurrent test jobs |
+| `target-jobs` | `auto` | Desired total across images |
+| `challenges-per-job` | `auto` | Desired batch size per image |
+| `workers` | `auto` | Four workers per CPU, up to 16 |
+| `tolerance-percent` | `3` | Time tolerance, in percent |
+
+The planner compares up to 8,192 combinations of job counts exhaustively.
+For larger searches it evaluates each possible next split against the
+whole queue. Among schedules within the tolerance of the fastest estimate,
+it prefers the fewest runner minutes, then the smallest total download.
+A feasible classic schedule sets the upper bound on estimated elapsed time.
+
+For manual sizing, set either `target-jobs` or `challenges-per-job`.
+This example requests 20 jobs with up to eight active at once.
 
 ```yaml
-with:
-  attempts: "3"
-  init-timeout: "45"
-  test-timeout: "120"
-  timeout-minutes: 90
+scheduler:
+  target-jobs: 20
+  max-parallel: 8
+  workers: 4
 ```
 
-## Storage and registries
+With 20 eligible jobs and eight runners available, 12 jobs queue at the
+start. The total can differ from the target when the selection is small,
+images differ, or timeouts require more jobs. The
+[GitHub matrix limit](https://docs.github.com/en/actions/reference/limits)
+is 256 jobs. If mandatory assignments exceed it, planning fails before
+dispatch.
 
-Each fresh runner can pull its own copy of the same image. Lowering
-`max-parallel` spreads downloads over time. Larger batches reduce repeated
-downloads when challenges share an image.
+### Checkout
 
-`pull-policy: missing` uses an image already on the runner.
-`pull-policy: always` requests a fresh pull. The size check uses the
-Linux/amd64 registry metadata after login. Set `disk-reserve-gib` to
-request extra free space for container writes, even on cache hits.
+The planning job reads the complete repository. By default, test runners
+check out assigned challenge directories, their tests, manifests, git-crypt
+metadata and referenced symlink targets. To support git-crypt unlock,
+the checkout includes every encrypted path and the private test roots
+that contain encrypted files. Use `checkout.include` for shared paths
+accessed indirectly.
 
-| `disk-cleanup` | GitHub-hosted Linux test runner |
-| --- | --- |
-| Omitted | Inherit `free-disk-space` (default `false`) |
-| `never` | Skip cleanup |
-| `always` | Remove the Android SDK, .NET and GHCup directories |
-| `auto` | Remove those directories only on a measured shortfall |
+```yaml
+checkout:
+  mode: auto
+  include:
+    - shared/
+    - scripts/
+```
 
-The runner checks the active Docker or containerd filesystem after cleanup.
-Registry size estimates cover the download. Extraction may require more
-space. Unknown estimates use Docker's normal pull behavior. Self-hosted
-runners and local runs skip SDK cleanup.
+`checkout.mode` accepts `auto`, `sparse` and `full`. If the planner
+cannot resolve the paths needed for sparse checkout, it falls back to a
+full checkout.
 
-Paths on the same device share free space. The disk report lists `/mnt`
-separately when present. See the [storage and Nix measurements](runtime-evaluation.md)
-for local results.
+### Storage and registries
 
-The combined report records resolved image IDs. If two jobs resolve the
-same image reference to different IDs, the summary includes a warning.
-The test results still determine the verdict.
-
-| Registry | Username | Token |
+| Key | Default | Options |
 | --- | --- | --- |
-| Docker Hub | `dockerhub-username` | `dockerhub-token` |
-| GitHub Container Registry | `ghcr-username` or `github.actor` | `ghcr-token` |
+| `images.preflight` | `auto` | `auto`, `always`, `off` |
+| `images.pull-policy` | `missing` | `missing`, `always` |
+| `storage.disk-cleanup` | `auto` | `auto`, `always`, `never` |
+| `storage.disk-reserve-gib` | `auto` | `auto` or a nonnegative number of GiB |
 
-Public GHCR images support anonymous pulls. For private packages, the token
-account needs package read access. Local runs use existing Docker logins.
+Automatic preflight checks selected images during hosted planning. Use
+`always` to include local planning, or `off` to defer checks until the job.
+A confirmed missing image or incompatible platform affects its own
+challenges. Other images can still run. Unknown metadata leaves the pull
+to Docker.
+
+`missing` reuses local images. `always` requests a pull on each runner.
+For private GitHub Container Registry packages, pass a token with package
+read access in the caller.
+
+```yaml
+secrets:
+  git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+  ghcr-username: ${{ secrets.GHCR_USERNAME }}
+  ghcr-token: ${{ secrets.GHCR_TOKEN }}
+```
+
+Public GHCR packages support anonymous pulls. Local runs use existing
+Docker logins. See the [secrets reference](../README.md#secrets) for
+Docker Hub.
+
+The runner measures free space on the filesystem backing the active image
+store. Paths on the same device share capacity, including `/mnt` on some
+hosts. When the registry provides a `linux/amd64` digest, jobs use that
+revision for the run.
+
+Cleanup estimates use prior disk measurements when available. Without
+them, the runner allows twice the compressed download size on containerd
+and reserves 128 MiB per active worker for writes. Use `disk-reserve-gib`
+to set a fixed reserve for the job. Estimated extraction and write costs
+can trigger cleanup. The pre-pull check fails only when the download and
+any explicit reserve exceed the available space.
+
+GitHub-hosted Linux runners can remove unused SDKs when space is short
+and measure free space again. Use `always` for cleanup before every job
+or `never` to skip it. Local runs skip SDK cleanup. See the
+[storage measurements](runtime-evaluation.md).
+
+### Caching
+
+The workflow creates no repository cache entries. Each runner can reuse
+its own pip downloads and Docker layers. When available, timing data from
+the previous successful branch push helps estimate the next run. Missing
+history changes only the estimates. Every selected script still runs.
+
+| Key under `cache` | `auto` (default) | `off` |
+| --- | --- | --- |
+| `dependencies` | Use the local pip cache | Bypass the pip cache |
+| `images` | Reuse local images per pull policy | Request a fresh pull |
+| `history` | Read previous job timings | Skip timing history |
+
+Set `cache: off` to disable all three. For a local replay, pass a timing
+file with `--history FILE` when planning.
 
 ## Results and reruns
 
-The `challenges` job publishes one summary. The default `summary-mode: auto`
-fits complete rows within the [step summary limit](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#step-isolation-and-limits).
-`summary-mode: compact` keeps totals, errors, failures and module timing.
-Download `dojo-ci-summary` for the full `summary.json`, `summary.tsv`
-and `tests.tsv`. The JSON includes per-job metadata, challenge results,
-test attempts and errors. `retention-days` defaults to seven days.
+The final `challenges` job publishes one GitHub summary. Callers need
+`contents: read` for checkout and `actions: read` to retrieve batch
+results from the run's [job logs](https://docs.github.com/en/rest/actions/workflow-jobs).
+The workflow transfers its plan through job outputs. Job results stay in
+the normal Actions logs. There are no downloadable workflow artifacts.
 
-Each worker checkpoints completed challenges. If an interrupted worker
-uploads a valid partial report, completed results remain visible. Missing
-rows receive 🟠 No result. A missing report marks its entire batch 🟠.
-Invalid reports also fail the check. Other batches continue running.
+A failed script or missing result fails the combined check. A failed job
+does not cancel the other jobs. A rerun of failed jobs reuses successful
+results from the same plan. A new plan gets a new set of results.
 
-Rerunning failed jobs reuses successful reports from the same plan.
-Generating a new plan starts a separate set of results.
-
-The `totals` workflow output is a JSON string. In a downstream job with
-`needs: solve`, use `${{ fromJSON(needs.solve.outputs.totals).passed }}`
-to read the pass count.
-
-| Fields | Unit |
+| `summary.mode` | Contents |
 | --- | --- |
-| `selected`, `tested`, `passed`, `failed`, `untested`, `missing` | Challenges |
-| `flaky` | Tests that passed after retry |
-| `images` | Distinct runnable image references |
-| `jobs` | Planned test jobs |
+| `auto` | Results, timing, tests, retries, failures and runner statistics |
+| `compact` | Totals, errors, failures, flaky scripts and module timing |
+| `full` | All available attempt details, including first-attempt passes |
 
-### Attempt logs
+The summary fits complete groups of rows within the
+[GitHub step summary limit](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#step-isolation-and-limits).
+Use the job log to investigate a failure.
 
-Download `dojo-ci-logs-<job>` for the job plan, results and attempt logs.
-The standalone [solve action](../actions/solve/action.yml) uses `dojo-ci-logs`.
+The **Tests** table lists public checks, private checks and solutions.
+**Init** and **Script** show the final attempt. **Total** includes every
+attempt, setup and cleanup. The two solve timing tables include only
+successful solve execution in their totals. Multiple solutions appear
+under one challenge, with a separate row for each solution.
 
-| Attempt | Test log | Startup log |
-| --- | --- | --- |
-| Final | `basics~one.log` | `basics~one.init.log` |
-| First of several | `basics~one.attempt-1.log` | `basics~one.attempt-1.init.log` |
-| Final for `test_startup` in a suite | `basics~one.test_startup.log` | `basics~one.test_startup.init.log` |
-
-See the [input reference](../README.md#inputs) and
-[local verification commands](../README.md#local-checks).
+See [workflow outputs](../README.md#outputs) for downstream jobs.

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -84,3 +86,94 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(specs["demo/two"]["image"], "fixture:2")
         self.assertFalse(specs["demo/two"]["privileged"])
         self.assertEqual(specs["demo/two"]["name"], "Two")
+
+    def test_collects_nested_errors_even_when_parent_invalid(self):
+        self.manifest.write_text(
+            "privileged: 1\n"
+            "modules: [{id: demo}, {id: sibling}, {}, {id: demo}, {id: sibling}]\n"
+        )
+        (self.module / "module.yml").write_text(
+            "image: 'invalid image'\n"
+            "challenges: [{id: first}, {id: second}, {id: first}, {}]\n"
+        )
+
+        for name, source in (("first", "id: other"), ("second", "interfaces: {}")):
+            folder = self.module / name
+            folder.mkdir()
+            (folder / "challenge.yml").write_text(source)
+
+        sibling = self.dojo / "sibling"
+        sibling.mkdir()
+        (sibling / "module.yml").write_text("challenges: [")
+
+        with self.assertRaises(SystemExit) as raised:
+            load_specs(self.dojo)
+
+        message = str(raised.exception)
+        for error in (
+            "dojo.yml: privileged",
+            "dojo.yml: modules.2.id",
+            "Duplicate module ID: demo",
+            "Duplicate module ID: sibling",
+            "demo/module.yml: image",
+            "demo/module.yml: challenges.3.id",
+            "Duplicate challenge ID: first",
+            "first/challenge.yml: Expected ID 'first', got 'other'",
+            "second/challenge.yml: interfaces",
+            "sibling/module.yml:",
+        ):
+            with self.subTest(error=error):
+                self.assertIn(error, message)
+
+    def test_invalid_inline_field_reported_once(self):
+        self.manifest.write_text(
+            "modules: [{id: demo, challenges: [{id: first, image: ''}]}]"
+        )
+
+        with self.assertRaises(SystemExit) as raised:
+            load_specs(self.dojo)
+
+        self.assertEqual(str(raised.exception).count("image"), 1)
+        self.assertIn("dojo.yml: modules.0.challenges.0.image", str(raised.exception))
+
+    def test_directory_validation_collects_every_missing_challenge(self):
+        self.manifest.write_text(
+            "modules: [{id: demo, challenges: [{id: first}, {id: second}]}]"
+        )
+
+        with self.assertRaises(SystemExit) as raised:
+            load_specs(self.dojo, validate_dirs=True)
+
+        for name in ("first", "second"):
+            self.assertIn(
+                f"demo/{name}: Missing challenge directory", str(raised.exception)
+            )
+
+    def test_compat_mode_uses_parent_ids_and_reports_mismatches(self):
+        self.manifest.write_text("modules: [{id: demo}]")
+        (self.module / "module.yml").write_text("id: other\nchallenges: [{id: first}]")
+        first = self.module / "first"
+        first.mkdir()
+        (first / "challenge.yml").write_text("id: old\nimage: fixture:1")
+
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            specs = load_specs(self.dojo, mode="compat")
+
+        self.assertEqual(list(specs), ["demo/first"])
+        self.assertEqual(specs["demo/first"]["image"], "fixture:1")
+        self.assertIn("Expected ID 'demo', got 'other'", stderr.getvalue())
+        self.assertIn("Expected ID 'first', got 'old'", stderr.getvalue())
+
+    def test_compat_mode_does_not_hide_unrelated_errors(self):
+        self.manifest.write_text("modules: [{id: demo}, {id: sibling}]")
+        (self.module / "module.yml").write_text(
+            "id: sibling\nchallenges: [{id: one}, {id: one}]\nprivileged: 1"
+        )
+
+        with self.assertRaises(SystemExit) as raised:
+            load_specs(self.dojo, mode="compat")
+
+        message = str(raised.exception)
+        self.assertIn("Expected ID 'demo', got 'sibling'", message)
+        self.assertIn("Duplicate challenge ID: one", message)
+        self.assertIn("privileged", message)

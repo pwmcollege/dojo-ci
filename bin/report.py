@@ -1,7 +1,9 @@
 import json
+import math
 import os
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from html import escape
 from pathlib import Path
 from typing import Literal
 
@@ -15,30 +17,109 @@ LABELS = {
     "missing": "🟠 No result",
 }
 
+ScriptVerdict = Literal["solved", "checked", "failed"]
+
+
+@dataclass(frozen=True)
+class Attempt:
+    verdict: ScriptVerdict
+    setup: float | None = None
+    init: float | None = None
+    script: float | None = None
+    cleanup: float | None = None
+
+    def __post_init__(self):
+        if self.verdict not in ("solved", "checked", "failed"):
+            raise ValueError("Invalid attempt verdict")
+
+        for seconds in (self.setup, self.init, self.script, self.cleanup):
+            if seconds is None:
+                continue
+
+            if (
+                type(seconds) not in (float, int)
+                or not math.isfinite(seconds)
+                or seconds < 0
+            ):
+                raise ValueError("Invalid attempt duration")
+
 
 @dataclass(frozen=True)
 class TestResult:
     name: str
-    verdict: Literal["solved", "checked", "failed"]
+    verdict: ScriptVerdict | Literal["missing"]
     seconds: float
     attempts: int
+    scope: Literal["public", "private"] = "private"
+    details: tuple[Attempt, ...] = ()
+
+    @classmethod
+    def from_dict(cls, row):
+        fields = dict(row)
+        details = tuple(Attempt(**item) for item in fields.pop("details", ()))
+        test = cls(**fields, details=details)
+
+        if test.scope not in ("public", "private"):
+            raise ValueError("Invalid test scope")
+
+        if details and (
+            len(details) != test.attempts
+            or details[-1].verdict != test.verdict
+            or any(item.verdict != "failed" for item in details[:-1])
+        ):
+            raise ValueError("Inconsistent attempt history")
+
+        return test
+
+    @property
+    def identifier(self):
+        return f"{self.scope}/{self.name}"
 
     @property
     def flaky(self):
         return self.verdict in ("solved", "checked") and self.attempts > 1
+
+    @property
+    def is_solve(self):
+        return self.scope == "private" and (
+            self.name == "solve" or self.name.startswith("solve_")
+        )
+
+    @property
+    def script_seconds(self):
+        return self.details[-1].script if self.details else None
+
+    @property
+    def init_seconds(self):
+        return self.details[-1].init if self.details else None
+
+    @property
+    def solve_seconds(self):
+        if self.is_solve and self.verdict == "solved":
+            return self.script_seconds
+
+        return None
 
 
 @dataclass(frozen=True)
 class Result:
     key: str
     verdict: Literal["solved", "checked", "failed", "untested", "missing"]
-    seconds: int = -1
+    seconds: float = -1
     attempts: int = 0
     tests: tuple[TestResult, ...] = ()
 
     @property
     def passed(self):
         return self.verdict in ("solved", "checked")
+
+    @property
+    def solves(self):
+        return [test for test in self.tests if test.is_solve]
+
+    @property
+    def solve_seconds(self):
+        return sum_times(test.solve_seconds for test in self.tests)
 
     @staticmethod
     def test_verdict(tests):
@@ -51,37 +132,77 @@ class Result:
         return "checked"
 
 
+def sum_times(values):
+    times = [value for value in values if value is not None]
+    return round(math.fsum(times), 6) if times else None
+
+
 def duration(seconds):
     if seconds < 0:
         return "n/a"
 
-    seconds = int(seconds)
+    minutes, seconds = divmod(int(seconds), 60)
+    return f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
 
-    if seconds < 60:
-        return f"{seconds}s"
 
-    minutes, seconds = divmod(seconds, 60)
-    return f"{minutes}m {seconds:02d}s"
+def precise_time(seconds):
+    if seconds is None or seconds < 0:
+        return "—"
+
+    minutes, milliseconds = divmod(round(seconds * 1000), 60000)
+    seconds = milliseconds / 1000
+    return f"{minutes}m {seconds:06.3f}s" if minutes else f"{seconds:.3f}s"
 
 
 @dataclass(frozen=True)
 class Section:
     name: str
     header: str
-    rows: list[str]
+    groups: list[list[str]]
     footer: str = ""
 
     def render(self):
-        return self.header + "\n".join(self.rows) + self.footer
+        rows = (row for group in self.groups for row in group)
+        return self.header + "\n".join(rows) + self.footer
 
 
 def details(name, title, rows, columns=""):
     return Section(
         name,
         f"<details><summary>{title}</summary>\n\n{columns}",
-        rows,
+        [[row] for row in rows],
         "\n\n</details>",
     )
+
+
+def table(name, title, columns, groups):
+    headings = "".join(f"<th>{column}</th>" for column in columns)
+    return Section(
+        name,
+        f"<details><summary>{title}</summary>\n\n"
+        f"<table>\n<thead><tr>{headings}</tr></thead>\n<tbody>\n",
+        groups,
+        "\n</tbody>\n</table>\n\n</details>",
+    )
+
+
+def cell(value, *, rows=1, columns=1, code=False):
+    if not rows:
+        return ""
+
+    span = f' rowspan="{rows}"' if rows > 1 else ""
+    if columns > 1:
+        span += f' colspan="{columns}"'
+
+    text = escape(str(value))
+    if code:
+        text = f"<code>{text}</code>"
+
+    return f"<td{span}>{text}</td>"
+
+
+def row(*cells):
+    return "<tr>" + "".join(cells) + "</tr>"
 
 
 def module_table(results):
@@ -94,91 +215,234 @@ def module_table(results):
     rows = []
 
     for module, challenges in modules.items():
-        passed = sum(result.passed for result in challenges)
-        times = [result.seconds for result in challenges if result.seconds >= 0]
-        total = duration(sum(times)) if times else "n/a"
-
-        rows.append(f"| `{module}` | {passed} / {len(challenges)} | {total} |")
+        passed = sum(
+            all(test.verdict == "solved" for test in result.solves)
+            for result in challenges
+        )
+        seconds = sum_times(result.solve_seconds for result in challenges)
+        rows.append(
+            f"| `{module}` | {passed} / {len(challenges)} | {precise_time(seconds)} |"
+        )
 
     return details(
         "modules",
         "Solve time by module",
         rows,
-        "| Module | Passed | Total time |\n| --- | ---: | ---: |\n",
+        "| Module | Solved | Solve time |\n| --- | ---: | ---: |\n",
     )
 
 
 def challenge_table(results):
-    rows = []
+    columns = ["Challenge", "Result", "Time"]
+    named = any(len(result.solves) > 1 for result in results)
+    if named:
+        columns.insert(1, "Solution")
 
-    for result in sorted(results, key=lambda result: result.seconds, reverse=True):
-        label = LABELS[result.verdict]
+    groups = []
+    for result in sorted(
+        results, key=lambda item: item.solve_seconds or 0, reverse=True
+    ):
+        solves = result.solves
+        width = 2 if named and len(solves) == 1 else 1
+        rows = []
 
-        if result.passed and result.attempts > 1 and len(result.tests) <= 1:
-            label += f" (attempt {result.attempts})"
+        for index, test in enumerate(solves):
+            rows.append(
+                row(
+                    cell(
+                        result.key,
+                        rows=0 if index else len(solves),
+                        columns=width,
+                        code=True,
+                    ),
+                    cell(test.name, code=True) if len(solves) > 1 else "",
+                    cell(LABELS[test.verdict]),
+                    cell(precise_time(test.solve_seconds)),
+                )
+            )
 
-        rows.append(f"| `{result.key}` | {label} | {duration(result.seconds)} |")
+        groups.append(rows)
 
-    return details(
-        "challenges",
-        "Solve time by challenge",
-        rows,
-        "| Challenge | Result | Time |\n| --- | --- | ---: |\n",
+    return table("solutions", "Solve time by challenge", columns, groups)
+
+
+def ordered_tests(result):
+    return sorted(
+        result.tests,
+        key=lambda test: (test.scope == "private", test.is_solve, test.name),
     )
 
 
 def test_table(results):
-    rows = []
+    groups = []
+    count = 0
 
     for result in results:
-        for test in result.tests:
-            label = LABELS[test.verdict]
+        scopes = Counter(test.scope for test in result.tests)
+        rows = []
 
+        for test in ordered_tests(result):
+            label = LABELS[test.verdict]
             if test.flaky:
                 label += " (flaky)"
 
             rows.append(
-                f"| `{result.key}` | `{test.name}` | {label} "
-                f"| {test.attempts} | {test.seconds:.2f}s |"
+                row(
+                    cell(result.key, rows=0 if rows else len(result.tests), code=True),
+                    cell(test.scope.title(), rows=scopes.pop(test.scope, 0)),
+                    cell(test.name, code=True),
+                    cell(label),
+                    cell(test.attempts or "—"),
+                    cell(precise_time(test.init_seconds)),
+                    cell(precise_time(test.script_seconds)),
+                    cell(precise_time(test.seconds)),
+                )
             )
 
-    return details(
-        "tests",
-        f"Tests ({len(rows)})",
-        rows,
-        "| Challenge | Test | Result | Attempts | Time |\n"
-        "| --- | --- | --- | ---: | ---: |\n",
-    )
+        if rows:
+            groups.append(rows)
+            count += len(rows)
+
+    columns = [
+        "Challenge",
+        "Scope",
+        "Case",
+        "Result",
+        "Attempts",
+        "Init",
+        "Script",
+        "Total",
+    ]
+    return table("tests", f"Tests ({count})", columns, groups)
 
 
-def sections(results, locked, issues, warnings, summary_mode):
+def attempt_table(results, full):
+    groups = []
+
+    for result in results:
+        cases = [
+            test
+            for test in ordered_tests(result)
+            if test.details and (full or test.flaky or test.verdict == "failed")
+        ]
+        count = sum(len(test.details) for test in cases)
+        rows = []
+
+        for test in cases:
+            for number, attempt in enumerate(test.details, 1):
+                rows.append(
+                    row(
+                        cell(result.key, rows=0 if rows else count, code=True),
+                        cell(
+                            test.identifier,
+                            rows=test.attempts if number == 1 else 0,
+                            code=True,
+                        ),
+                        cell(number),
+                        cell(precise_time(attempt.setup)),
+                        cell(precise_time(attempt.init)),
+                        cell(precise_time(attempt.script)),
+                        cell(precise_time(attempt.cleanup)),
+                        cell(LABELS[attempt.verdict]),
+                    )
+                )
+
+        if rows:
+            groups.append(rows)
+
+    columns = [
+        "Challenge",
+        "Case",
+        "Attempt",
+        "Setup",
+        "Init",
+        "Script",
+        "Cleanup",
+        "Result",
+    ]
+    return table("attempts", "Attempt details", columns, groups)
+
+
+def runner_table(batches):
+    groups = []
+
+    for batch, data in batches.items():
+        job = f"#{int(batch):03}" if batch.isdigit() else batch
+        disk = data.get("peak_bytes")
+        if disk is None:
+            disk = data.get("disk_bytes")
+
+        groups.append(
+            [
+                row(
+                    cell(job),
+                    cell(data.get("challenges", "—")),
+                    cell(data.get("workers", "—")),
+                    cell(precise_time(data.get("pull_seconds"))),
+                    cell(precise_time(data.get("setup_seconds"))),
+                    cell(precise_time(data.get("execution_seconds"))),
+                    cell(f"{disk / 1024**3:.2f} GiB" if disk is not None else "—"),
+                )
+            ]
+        )
+
+    columns = ["Job", "Challenges", "Workers", "Pull", "Setup", "Execution", "Disk"]
+    return table("runners", "Runner statistics", columns, groups)
+
+
+def sections(results, locked, issues, warnings, summary_mode, batches):
     if issues:
         yield Section(
-            "errors", "**Job errors**\n\n", [f"- {issue}" for issue in issues]
+            "errors", "**Job errors**\n\n", [[f"- {issue}"] for issue in issues]
         )
 
     if warnings:
         yield Section(
-            "warnings", "**Warnings**\n\n", [f"- {warning}" for warning in warnings]
+            "warnings", "**Warnings**\n\n", [[f"- {warning}"] for warning in warnings]
         )
 
-    if not results:
-        return
-
-    failed = [f"- `{result.key}`" for result in results if result.verdict == "failed"]
-
+    failed = [[f"- `{result.key}`"] for result in results if result.verdict == "failed"]
     if failed:
         yield Section("failures", "**Failed**\n\n", failed)
 
-    yield module_table(results)
+    flaky = [
+        [f"- `{result.key}` `{test.identifier}` (attempt {test.attempts})"]
+        for result in results
+        for test in result.tests
+        if test.flaky
+    ]
+    if flaky:
+        yield Section("flaky tests", "**Flaky tests**\n\n", flaky)
+
+    solves = [result for result in results if result.solves]
+    if solves:
+        yield module_table(solves)
 
     if summary_mode == "compact":
         return
 
-    yield challenge_table(results)
+    if solves:
+        yield challenge_table(solves)
 
     if any(result.tests for result in results):
         yield test_table(results)
+        attempts = attempt_table(results, summary_mode == "full")
+
+        if attempts.groups:
+            yield attempts
+
+    unavailable = [
+        f"| `{result.key}` | {LABELS[result.verdict]} |"
+        for result in results
+        if result.verdict in ("untested", "missing")
+    ]
+    if unavailable:
+        yield details(
+            "challenges",
+            f"Coverage ({len(unavailable)})",
+            unavailable,
+            "| Challenge | Result |\n| --- | --- |\n",
+        )
 
     if locked:
         yield details(
@@ -186,6 +450,9 @@ def sections(results, locked, issues, warnings, summary_mode):
             f"Locked private tests ({len(locked)})",
             [f"- `{key}`" for key in locked],
         )
+
+    if batches:
+        yield runner_table(batches)
 
 
 def omission_note(omitted):
@@ -206,8 +473,8 @@ def fit_summary(header, blocks):
     if len(text.encode()) < SUMMARY_BYTES:
         return text
 
-    # Reserve space for every omission count and keep complete rows in priority order.
-    omitted = {block.name: len(block.rows) for block in blocks}
+    # Keep merged cells together when a section exceeds the remaining space.
+    omitted = {block.name: sum(map(len, block.groups)) for block in blocks}
     remaining = SUMMARY_BYTES - len(f"{header}\n\n{omission_note(omitted)}\n".encode())
     parts = [header]
 
@@ -215,11 +482,11 @@ def fit_summary(header, blocks):
         available = remaining - len(f"\n\n{block.header}{block.footer}".encode())
         rows = []
 
-        for row in block.rows:
-            size = len(row.encode()) + bool(rows)
+        for group in block.groups:
+            size = len("\n".join(group).encode()) + bool(rows)
 
             if size <= available:
-                rows.append(row)
+                rows.extend(group)
                 available -= size
 
         if rows:
@@ -232,7 +499,9 @@ def fit_summary(header, blocks):
 
 
 def challenge_seconds(results):
-    return sum(result.seconds for result in results if result.seconds >= 0)
+    return round(
+        math.fsum(result.seconds for result in results if result.seconds >= 0), 6
+    )
 
 
 def summary_totals(results, counts, metadata):
@@ -251,8 +520,41 @@ def summary_totals(results, counts, metadata):
     }
 
 
+def display_results(results, planned_scripts):
+    # A missing job may account for just one solution of a split challenge.
+    for result in results:
+        if (
+            result.verdict not in ("missing", "failed")
+            or result.key not in planned_scripts
+        ):
+            yield result
+            continue
+
+        recorded = {test.identifier: test for test in result.tests}
+        tests = []
+
+        for identifier in planned_scripts[result.key]:
+            if identifier in recorded:
+                tests.append(recorded[identifier])
+            else:
+                scope, name = identifier.split("/", 1)
+                tests.append(TestResult(name, "missing", -1, 0, scope))
+
+        yield replace(result, tests=tuple(tests))
+
+
 def markdown(
-    results, counts, total, elapsed, locked, issues, *, warnings=(), summary_mode="auto"
+    results,
+    counts,
+    total,
+    elapsed,
+    locked,
+    issues,
+    *,
+    warnings=(),
+    summary_mode="auto",
+    batches=None,
+    planned_scripts=None,
 ):
     totals = summary_totals(results, counts, {})
     labels = [f"{label} **{counts[verdict]}**" for verdict, label in LABELS.items()]
@@ -272,7 +574,8 @@ def markdown(
     if not results:
         header.append("No affected challenges")
 
-    blocks = list(sections(results, locked, issues, warnings, summary_mode))
+    rows = list(display_results(results, planned_scripts or {}))
+    blocks = list(sections(rows, locked, issues, warnings, summary_mode, batches))
     return fit_summary("\n\n".join(header), blocks)
 
 
@@ -293,6 +596,9 @@ def write_tables(directory, results):
                     test.verdict,
                     test.attempts,
                     test.seconds,
+                    test.scope,
+                    test.init_seconds if test.init_seconds is not None else "",
+                    test.script_seconds if test.script_seconds is not None else "",
                     sep="\t",
                     file=stream,
                 )
@@ -346,6 +652,7 @@ def report(
         "totals": totals,
         "elapsed_seconds": elapsed,
         "challenge_seconds": challenge_seconds(results),
+        "solve_seconds": sum_times(result.solve_seconds for result in results),
         "issues": issues,
         "warnings": warnings,
         "locked": locked,
@@ -371,6 +678,8 @@ def report(
             issues,
             warnings=warnings,
             summary_mode=summary_mode,
+            batches=data["batches"],
+            planned_scripts=metadata.get("planned_scripts"),
         )
 
         with Path(summary).open("a") as stream:

@@ -17,7 +17,7 @@ Nonempty = Annotated[str, Field(pattern=r"\S")]
 
 
 class Settings(BaseModel):
-    image: Nonempty = DEFAULT_IMAGE
+    image: Annotated[str, Field(pattern=r"^\S+$")] = DEFAULT_IMAGE
     privileged: StrictBool = False
     interfaces: list = DEFAULT_INTERFACES
 
@@ -45,106 +45,149 @@ class Module(Settings):
     resources: list[Resource] = []
     challenges: list[Challenge] = []
 
-    @model_validator(mode="after")
-    def check_challenges(self):
-        ids = [r.id for r in self.resources if r.type == "challenge"]
-        ids.extend(c.id for c in self.challenges)
-        check_ids(ids, "challenge")
-
-        return self
-
 
 class Dojo(Settings):
     id: Nonempty | None = None
     modules: list[Module] = Field(min_length=1)
 
-    @model_validator(mode="after")
-    def check_modules(self):
-        check_ids((module.id for module in self.modules), "module")
 
-        return self
+def entries(data, field):
+    items = data.get(field)
 
-
-def check_ids(ids, kind):
-    seen = set()
-
-    for key in ids:
-        if key in seen:
-            raise ValueError(f"Duplicate {kind} ID: {key}")
-
-        seen.add(key)
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                yield item
 
 
-def load_manifest(path, schema, entry=None):
-    data = {}
+def challenge_entries(module):
+    for resource in entries(module, "resources"):
+        if resource.get("type") == "challenge":
+            yield resource
 
-    if path.exists():
+    yield from entries(module, "challenges")
+
+
+class ManifestReader:
+    def __init__(self, mode):
+        if mode not in ("strict", "compat"):
+            raise ValueError(f"Invalid manifest mode: {mode}")
+
+        self.mode = mode
+        self.errors = []
+
+    def index(self, path, kind, items):
+        by_id = {}
+
+        for item in items:
+            key = item.get("id")
+            if not isinstance(key, str) or not key.strip():
+                continue
+
+            if key in by_id:
+                self.errors.append(f"{path}: Duplicate {kind} ID: {key}")
+            else:
+                by_id[key] = item
+
+        return by_id
+
+    def read(self, path):
+        if not path.exists():
+            return {}
+
         try:
             data = yaml.safe_load(path.read_text())
-        except yaml.YAMLError as error:
-            sys.exit(f"{path}: {error}")
+        except (OSError, UnicodeError, yaml.YAMLError) as error:
+            self.errors.append(f"{path}: {error}")
+            return {}
 
         if data is None:
-            data = {}
+            return {}
 
         if not isinstance(data, dict):
-            sys.exit(f"{path}: Expected a mapping")
+            self.errors.append(f"{path}: Expected a mapping")
+            return {}
 
-    if entry:
-        if "id" in data and data["id"] != entry["id"]:
-            sys.exit(f"{path}: Expected ID {entry['id']!r}, got {data['id']!r}")
+        return data
 
-        # Inline fields override the nested manifest.
-        data.update(entry)
+    def load(self, path, schema, entry=None, siblings=()):
+        data = self.read(path)
 
-    try:
-        model = schema.model_validate(data)
-    except ValidationError as error:
-        messages = []
+        if entry:
+            if "id" in data and data["id"] != entry["id"]:
+                found = data["id"]
+                message = f"{path}: Expected ID {entry['id']!r}, got {found!r}"
+                legacy = (
+                    isinstance(found, str) and found.strip() and found not in siblings
+                )
 
-        for issue in error.errors():
-            field = ".".join(map(str, issue["loc"]))
-            messages.append(f"{path}: {field or 'manifest'}: {issue['msg']}")
+                if self.mode == "compat" and legacy:
+                    print(f"WARNING  {message}. Using {entry['id']!r}", file=sys.stderr)
+                else:
+                    self.errors.append(message)
 
-        sys.exit("\n".join(messages))
+            data.update(entry)
 
-    # Preserve inheritance when a child omits a setting.
-    return model.model_dump(exclude_unset=True)
+        try:
+            model = schema.model_validate(data)
+        except ValidationError as error:
+            for issue in error.errors():
+                fields = issue["loc"]
+
+                # The parent already reported invalid inline fields.
+                if entry and fields and fields[0] in entry:
+                    continue
+
+                field = ".".join(map(str, fields)) or "manifest"
+                self.errors.append(f"{path}: {field}: {issue['msg']}")
+
+            # Visit identifiable children even when their siblings are invalid.
+            return data
+
+        return model.model_dump(exclude_unset=True)
+
+    def resolve(self, dojo_dir, validate_dirs):
+        path = dojo_dir / "dojo.yml"
+        dojo = self.load(path, Dojo)
+        modules = self.index(path, "module", entries(dojo, "modules"))
+
+        for module_id, entry in modules.items():
+            module_dir = dojo_dir / module_id
+            path = module_dir / "module.yml"
+            module = self.load(path, Module, entry, modules)
+            challenges = self.index(path, "challenge", challenge_entries(module))
+
+            for challenge_id, challenge in challenges.items():
+                directory = module_dir / challenge_id
+                if validate_dirs and not directory.is_dir():
+                    self.errors.append(f"{directory}: Missing challenge directory")
+
+                details = self.load(
+                    directory / "challenge.yml", Challenge, challenge, challenges
+                )
+                settings = {**dojo, **module, **details}
+
+                yield {
+                    "module": module_id,
+                    "challenge": challenge_id,
+                    "path": str(directory.relative_to(dojo_dir)),
+                    "exists": directory.is_dir(),
+                    "name": details.get("name"),
+                    "image": settings.get("image", DEFAULT_IMAGE),
+                    "privileged": settings.get("privileged", False),
+                    "interfaces": settings.get("interfaces", DEFAULT_INTERFACES),
+                }
 
 
-def resolve(dojo_dir):
-    dojo = load_manifest(dojo_dir / "dojo.yml", Dojo)
-
-    for entry in dojo["modules"]:
-        module_dir = dojo_dir / entry["id"]
-        module = load_manifest(module_dir / "module.yml", Module, entry)
-
-        resources = module.get("resources", [])
-        challenges = [r for r in resources if r["type"] == "challenge"]
-        challenges.extend(module.get("challenges", []))
-
-        for challenge in challenges:
-            directory = module_dir / challenge["id"]
-            details = load_manifest(directory / "challenge.yml", Challenge, challenge)
-            settings = {**dojo, **module, **details}
-
-            yield {
-                "module": module["id"],
-                "challenge": details["id"],
-                "path": str(directory.relative_to(dojo_dir)),
-                "exists": directory.is_dir(),
-                "name": details.get("name"),
-                "image": settings.get("image", DEFAULT_IMAGE),
-                "privileged": settings.get("privileged", False),
-                "interfaces": settings.get("interfaces", DEFAULT_INTERFACES),
-            }
-
-
-def load_specs(dojo_dir):
+def load_specs(dojo_dir, mode="strict", *, validate_dirs=False):
     if not (dojo_dir / "dojo.yml").exists():
         sys.exit(f"Missing manifest: {dojo_dir / 'dojo.yml'}")
 
-    specs = {spec["path"]: spec for spec in resolve(dojo_dir)}
+    reader = ManifestReader(mode)
+    specs = {spec["path"]: spec for spec in reader.resolve(dojo_dir, validate_dirs)}
+
+    if reader.errors:
+        sys.exit("\n".join(reader.errors))
 
     if not specs:
         sys.exit(f"{dojo_dir / 'dojo.yml'}: No challenges")

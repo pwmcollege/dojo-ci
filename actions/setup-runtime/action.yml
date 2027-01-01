@@ -7,10 +7,13 @@ inputs:
     required: false
     default: .dojo-ci
 
-  python-version:
-    description: Python version
-    required: false
-    default: "3.x"
+  planning:
+    description: Planning job
+    default: "false"
+
+  dependencies:
+    description: Runner-local dependency cache
+    default: auto
 
   dockerhub-username:
     description: Docker Hub username
@@ -37,14 +40,23 @@ runs:
   steps:
     - uses: actions/setup-python@v7
       with:
-        python-version: ${{ inputs.python-version }}
+        python-version: "3.x"
         check-latest: true
 
     - name: Install dependencies
       shell: bash
-      run: python -m pip install --upgrade --quiet -r "${{ inputs.dojo-ci-path }}/requirements.txt"
+      env:
+        DEPENDENCIES: ${{ inputs.dependencies }}
+        DOJO_CI: ${{ inputs.dojo-ci-path }}
+      run: |
+        if [ "$DEPENDENCIES" = off ]; then
+          export PIP_NO_CACHE_DIR=1
+        fi
+
+        python -m pip install --upgrade --quiet -r "$DOJO_CI/requirements.txt"
 
     - name: Load legacy netfilter
+      if: inputs.planning != 'true'
       shell: bash
       run: |
         sudo modprobe ip_tables iptable_filter

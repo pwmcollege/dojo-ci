@@ -8,20 +8,62 @@ challenge=$3
 image=$4
 privileged=$5
 solve=$6
-public=$7
+check=$7
+scope=${TEST_SCOPE:-public}
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 python=${PYTHON:-python3}
 container="dojo-ci-$module-$challenge-$$"
 
 init_timeout=${INIT_TIMEOUT:-30}
-solve_timeout=${TEST_TIMEOUT:-600}
+script_timeout=${TEST_TIMEOUT:-600}
 
-# Keep the container alive through both timeouts and setup.
-lifetime=$((init_timeout + solve_timeout + 300))
-if (( lifetime < 3600 )); then
-  lifetime=3600
+timings=${TIMING_FILE:-/dev/null}
+
+if (( init_timeout == 0 || script_timeout == 0 )); then
+  lifetime=infinity
+else
+  lifetime=$((init_timeout + script_timeout + 300))
+  if (( lifetime < 3600 )); then
+    lifetime=3600
+  fi
 fi
+
+# Run inside the container so Docker startup and transport stay out of script time.
+# shellcheck disable=SC2329
+measure() {
+  local phase=$1 limit=$2 program=$3
+  local -a command=("$program")
+
+  if (( limit > 0 )); then
+    if [ "$phase" = init ]; then
+      command=(timeout -k 10 "$limit" "$program")
+    else
+      command=(timeout "$limit" "$program")
+    fi
+  fi
+
+  if command -v python3 >/dev/null; then
+    python3 -I -S -c '
+import subprocess
+import sys
+import time
+
+start = time.monotonic()
+status = subprocess.call(sys.argv[2:], stderr=subprocess.STDOUT)
+elapsed = time.monotonic() - start
+
+print(sys.argv[1], elapsed, file=sys.stderr)
+sys.exit(status)
+' "$phase" "${command[@]}"
+  else
+    # Minimal images may only provide Bash.
+    local TIMEFORMAT="$phase %R"
+    time "${command[@]}" 2>&1
+  fi
+}
+
+timer=$(declare -f measure)
 
 # docker cp preserves symlinks.
 deref() {
@@ -51,12 +93,12 @@ if [ "$solve" != - ]; then
   check_script SOLVE "$solve"
 fi
 
-if [ "$public" != - ]; then
-  public=$(deref "$public")
-  check_script TEST "$public"
+if [ "$check" != - ]; then
+  check=$(deref "$check")
+  check_script TEST "$check"
 fi
 
-[ "$solve" != - ] || [ "$public" != - ] || {
+[ "$solve" != - ] || [ "$check" != - ] || {
   echo "NO TEST  $module/$challenge" >&2
   exit 1
 }
@@ -77,24 +119,38 @@ docker run -d --rm --name "$container" --platform linux/amd64 \
   --pids-limit 1024 --cpus 4 --memory 4g "${caps[@]}" \
   --entrypoint sh "$image" -c 'mkdir -p /challenge && exec sleep "$1"' sh "$lifetime" >/dev/null
 
-trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-
-for _ in $(seq 1 100); do
-  docker exec "$container" test -d /challenge 2>/dev/null && break
-  sleep 0.1
-done
-
-docker exec "$container" test -d /challenge || {
-  echo "BOOTFAIL $module/$challenge  (missing /challenge)" >&2
-  exit 1
+# shellcheck disable=SC2329
+cleanup() {
+  local TIMEFORMAT="cleanup %R"
+  { time docker rm -f "$container" >/dev/null 2>&1; } 2>>"$timings" || true
 }
+
+trap 'cleanup' EXIT
+
+wait_for_challenge() {
+  local attempt
+
+  for ((attempt = 1; attempt <= 100; attempt++)); do
+    if docker exec "$container" test -d /challenge 2>/dev/null; then
+      return 0
+    fi
+
+    sleep 0.1
+  done
+
+  echo "BOOTFAIL $module/$challenge  (missing /challenge)" >&2
+  return 1
+}
+
+wait_for_challenge
 
 "$python" "$here/challenge-tar.py" "$dojo_dir/$module/$challenge" "$dojo_dir" |
   docker cp - "$container:/challenge"
 
 # Reserve stdin for the flag. Batched find -exec propagates errors under set -e.
-docker exec -i -e INIT_TIMEOUT="$init_timeout" "$container" bash -c '
+docker exec -i -e INIT_TIMEOUT="$init_timeout" "$container" bash -c "$timer"'
 set -e
+exec 3>&2 2>&1
 
 find /challenge/ -mindepth 1 -exec chown root:root {} \;
 find /challenge/ -mindepth 1 -exec chmod 4755 {} \;
@@ -113,9 +169,9 @@ read -r -t 5 flag && printf "%s\n" "$flag" | install -m 400 /dev/stdin /flag
 test -s /flag
 
 if [ -x /challenge/.init ]; then
-  PATH="/run/challenge/bin:$PATH" timeout -k 10 "$INIT_TIMEOUT" /challenge/.init
+  PATH="/run/challenge/bin:$PATH" measure init "$INIT_TIMEOUT" /challenge/.init 2>&3
 fi
-' <<<"$flag" >"${INIT_LOG:-/dev/stderr}" 2>&1
+' <<<"$flag" >"${INIT_LOG:-/dev/stderr}" 2>>"$timings"
 
 # Read the full stream to avoid SIGPIPE with grep -q.
 leaks=$(docker exec "$container" sh -c 'tr "\0" "\n" </proc/1/environ | grep -ci flag || true')
@@ -130,16 +186,16 @@ install_script() {
 
   docker cp "$src" "$container:$dest"
 
-  docker exec "$container" test -s "$dest" || {
-    echo "BOOTFAIL $module/$challenge  (missing or empty $dest)" >&2
+  if ! docker exec "$container" sh -c 'test -s "$1" && chmod 0555 "$1"' sh "$dest"; then
+    echo "BOOTFAIL $module/$challenge  (cannot install $dest)" >&2
     return 1
-  }
-
-  docker exec "$container" chmod 0555 "$dest"
+  fi
 }
 
 run_as_student() {
-  docker exec -u 1000 -w /home/hacker "$container" timeout "$solve_timeout" "$1" 2>&1
+  docker exec -u 1000 -w /home/hacker "$container" bash -c "$timer"'
+    measure script "$1" "$2"
+  ' bash "$script_timeout" "$1" 2>>"$timings"
 }
 
 leaked() {
@@ -148,8 +204,8 @@ leaked() {
   [[ $squashed == *"$flag"* ]]
 }
 
-if [ "$public" != - ]; then
-  install_script "$public" /tmp/test
+if [ "$check" != - ]; then
+  install_script "$check" /tmp/test
 
   set +e
   out=$(run_as_student /tmp/test)
@@ -158,14 +214,14 @@ if [ "$public" != - ]; then
 
   # Check before logging failures. Exit 3 disables retries.
   if leaked "$out"; then
-    echo "LEAK     $module/$challenge  (flag in public test output)" >&2
+    echo "LEAK     $module/$challenge  (flag in $scope test output)" >&2
     exit 3
   fi
 
   if [ "$rc" -ne 0 ]; then
     {
-      echo "FAILED   $module/$challenge  (public test exit $rc)"
-      echo "Public test output (last 40 lines)"
+      echo "FAILED   $module/$challenge  ($scope test exit $rc)"
+      echo "Test output (last 40 lines)"
       printf '%s\n' "$out" | tail -40
     } >&2
 

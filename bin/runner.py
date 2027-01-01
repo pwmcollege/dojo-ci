@@ -1,3 +1,4 @@
+import math
 import os
 import subprocess
 import sys
@@ -8,7 +9,7 @@ from time import monotonic
 
 from images import ensure_image
 from plan import Task, Test
-from report import Result, TestResult
+from report import Attempt, Result, TestResult
 
 BIN = Path(__file__).resolve().parent
 NO_RETRY = 3
@@ -25,7 +26,9 @@ def worker_count(requested):
     return min(16, (cores or 4) * 4)
 
 
-def prepare_images(tasks, *, pull_policy, disk_cleanup, disk_reserve_gib):
+def prepare_images(
+    tasks, *, pull_policy, disk_cleanup, disk_reserve_gib, metadata=None, workers=1
+):
     images = []
 
     for image in sorted({task.image for task in tasks}):
@@ -35,6 +38,8 @@ def prepare_images(tasks, *, pull_policy, disk_cleanup, disk_reserve_gib):
                 pull_policy=pull_policy,
                 disk_cleanup=disk_cleanup,
                 disk_reserve_gib=disk_reserve_gib,
+                metadata=(metadata or {}).get(image),
+                workers=min(workers, len(tasks)),
             )
         )
 
@@ -67,6 +72,28 @@ def read_verdict(key, status):
     return "failed"
 
 
+def read_timings(path, verdict, elapsed):
+    stages = {}
+
+    if path.exists():
+        for line in path.read_text(errors="replace").splitlines():
+            phase, _, value = line.partition(" ")
+
+            if phase not in ("init", "script", "cleanup"):
+                print(line, file=sys.stderr)
+                continue
+
+            seconds = float(value.replace(",", "."))
+
+            if math.isfinite(seconds) and seconds >= 0:
+                stages[phase] = round(seconds, 6)
+
+        path.unlink()
+
+    setup = max(0.0, elapsed - sum(stages.values()))
+    return Attempt(verdict, setup=round(setup, 6), **stages)
+
+
 @dataclass(frozen=True)
 class Runner:
     dojo: Path
@@ -79,29 +106,40 @@ class Runner:
         name = task.key.replace("/", "~")
 
         if len(task.tests) > 1:
-            name += f".{test.path.name}"
+            name += f".{test.scope}.{test.path.name}"
 
         logs = self.results / "logs"
         log = logs / f"{name}.log"
         init_log = logs / f"{name}.init.log"
+        timings = self.results / "time" / f"{name}.stages"
         status = self.results / "status" / name
+
+        init_timeout = (
+            self.init_timeout if test.init_timeout is None else test.init_timeout
+        )
+        timeout = self.timeout if test.timeout is None else test.timeout
+        attempts = self.attempts if test.attempts is None else test.attempts
 
         env = {
             **os.environ,
-            "INIT_TIMEOUT": str(self.init_timeout),
-            "TEST_TIMEOUT": str(self.timeout),
+            "INIT_TIMEOUT": str(init_timeout),
+            "TEST_TIMEOUT": str(timeout),
+            "TEST_SCOPE": test.scope,
             "INIT_LOG": str(init_log),
+            "TIMING_FILE": str(timings),
             "VERDICT_FILE": str(status),
         }
 
         started = monotonic()
-        verdict = "failed"
+        details = []
 
-        for attempt in range(1, self.attempts + 1):
+        for attempt in range(1, attempts + 1):
             if attempt > 1:
                 archive_attempt(logs, name, attempt - 1)
 
             status.unlink(missing_ok=True)
+            timings.unlink(missing_ok=True)
+            attempt_start = monotonic()
 
             with log.open("w") as output:
                 process = subprocess.run(
@@ -112,18 +150,30 @@ class Runner:
                     check=False,
                 )
 
-            if process.returncode == 0:
-                verdict = read_verdict(task.key, status)
+            elapsed = monotonic() - attempt_start
+            verdict = (
+                read_verdict(task.key, status) if process.returncode == 0 else "failed"
+            )
+            details.append(read_timings(timings, verdict, elapsed))
+
+            if process.returncode in (0, NO_RETRY):
                 break
 
-            if process.returncode == NO_RETRY:
-                break
+            if attempt < attempts:
+                print(f"RETRY    {task.key}/{test.identifier}  (attempt {attempt + 1})")
 
-        elapsed = round(monotonic() - started, 2)
-        result = TestResult(test.path.name, verdict, elapsed, attempt)
+        elapsed = round(monotonic() - started, 6)
+        result = TestResult(
+            test.path.name,
+            verdict,
+            elapsed,
+            len(details),
+            test.scope,
+            tuple(details),
+        )
 
         if verdict == "failed":
-            print(f"FAILED   {task.key}/{result.name}", file=sys.stderr)
+            print(f"FAILED   {task.key}/{test.identifier}", file=sys.stderr)
             print(log.read_text(errors="replace"), end="", file=sys.stderr)
 
         return result
@@ -131,7 +181,7 @@ class Runner:
     def run_one(self, task: Task) -> Result:
         started = monotonic()
         tests = tuple(self.run_test(task, test) for test in task.tests)
-        elapsed = int(monotonic() - started)
+        elapsed = round(monotonic() - started, 6)
 
         verdict = Result.test_verdict(tests)
         attempts = max(test.attempts for test in tests)
@@ -149,7 +199,7 @@ class Runner:
                 label = (
                     result.key
                     if len(result.tests) == 1
-                    else f"{result.key}/{test.name}"
+                    else f"{result.key}/{test.identifier}"
                 )
                 print(f"FLAKY    {label}  (attempt {test.attempts})")
 

@@ -4,11 +4,13 @@ import json
 import math
 import os
 import sys
-from dataclasses import asdict, dataclass
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from time import time
 
 from batches import load_plan
+from history import write_timings
 from report import Result, TestResult, report
 
 
@@ -18,8 +20,12 @@ class Checkpoint:
     generation: str
     batch: str
     started: float
+    rows: list[dict] = field(default_factory=list, init=False)
 
     def write(self, results, issues, metadata, *, complete=False):
+        # Results are immutable and appended in completion order.
+        self.rows.extend(asdict(result) for result in results[len(self.rows) :])
+
         data = {
             "generation": self.generation,
             "batch": self.batch,
@@ -28,35 +34,42 @@ class Checkpoint:
             "complete": complete,
             "issues": issues,
             "metadata": metadata,
-            "results": [asdict(result) for result in results],
+            "results": self.rows,
         }
 
-        # The uploader must see either the last complete write or the new one.
+        # An interrupted job can still publish its last complete checkpoint.
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(data) + "\n")
+        temporary.write_text(json.dumps(data, separators=(",", ":")) + "\n")
         temporary.replace(self.path)
 
 
 def read_result(row, expected_tests):
-    tests = tuple(TestResult(**test) for test in row.pop("tests", []))
+    tests = tuple(TestResult.from_dict(test) for test in row.pop("tests", []))
     result = Result(**row, tests=tests)
 
     if result.verdict not in ("solved", "checked", "failed", "missing"):
         raise ValueError(f"Invalid verdict for {result.key}")
 
-    if not math.isfinite(result.seconds) or type(result.attempts) is not int:
+    if (
+        type(result.seconds) not in (int, float)
+        or not math.isfinite(result.seconds)
+        or type(result.attempts) is not int
+        or result.attempts < 0
+    ):
         raise ValueError(f"Invalid result metrics for {result.key}")
 
     if tests:
-        if [test.name for test in tests] != expected_tests:
+        if [test.identifier for test in tests] != expected_tests:
             raise ValueError(f"Test names differ from plan for {result.key}")
 
         for test in tests:
-            if test.verdict not in ("solved", "checked", "failed"):
+            success = "solved" if test.is_solve else "checked"
+            if test.verdict not in (success, "failed"):
                 raise ValueError(f"Invalid test verdict for {result.key}")
 
             if (
-                not math.isfinite(test.seconds)
+                type(test.seconds) not in (int, float)
+                or not math.isfinite(test.seconds)
                 or test.seconds < 0
                 or type(test.attempts) is not int
                 or test.attempts < 1
@@ -99,6 +112,21 @@ def read_results(path, plan, batch):
     ):
         raise ValueError("Invalid image ID")
 
+    for key in (
+        "setup_seconds",
+        "pull_seconds",
+        "execution_seconds",
+        "peak_bytes",
+        "disk_bytes",
+        "challenges",
+        "workers",
+    ):
+        value = metadata.get(key)
+        if value is not None and (
+            type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        ):
+            raise ValueError(f"Invalid job measurement: {key}")
+
     if (
         not all(math.isfinite(data[key]) for key in ("started", "finished"))
         or data["finished"] < data["started"]
@@ -133,9 +161,35 @@ def read_results(path, plan, batch):
     return results, data
 
 
-def summarize(directory, status, summary_mode="auto"):
+def merge_results(plan, rows):
+    parts = defaultdict(list)
+    for result in rows:
+        parts[result.key].append(result)
+
+    for key in plan["selected"]:
+        group = parts[key]
+        if len(group) == 1:
+            yield group[0]
+            continue
+
+        by_name = {test.identifier: test for result in group for test in result.tests}
+        tests = tuple(by_name[name] for name in plan["scripts"][key] if name in by_name)
+
+        verdict = Result.test_verdict(tests)
+        if any(result.verdict == "missing" for result in group):
+            verdict = "missing"
+        elif any(result.verdict == "failed" for result in group):
+            verdict = "failed"
+
+        seconds = sum(max(result.seconds, 0) for result in group)
+        attempts = max(result.attempts for result in group)
+        yield Result(key, verdict, seconds, attempts, tests)
+
+
+def summarize(directory, status, summary_mode=None):
     plan = load_plan(directory / "plan.json")
     results = [Result(key, "untested") for key in plan["untested"]]
+    results.extend(Result(key, "missing") for key in plan["blocked"])
     issues = list(plan["issues"])
     warnings = []
     images = {}
@@ -173,6 +227,7 @@ def summarize(directory, status, summary_mode="auto"):
                 f"Image IDs differ for {image} ({', '.join(sorted(identifiers))})"
             )
 
+    results = list(merge_results(plan, results))
     elapsed = int(max(finishes) - min(starts)) if starts else 0
     expected_status = "success" if plan["batches"] else "skipped"
     failed = any(result.verdict == "failed" for result in results)
@@ -180,7 +235,15 @@ def summarize(directory, status, summary_mode="auto"):
     if status != expected_status and not failed and not issues:
         issues.append(f"Unexpected matrix status '{status}'")
 
-    metadata = {"images": len(images), "jobs": len(plan["batches"]), "batches": batches}
+    if plan["config"]["cache"]["history"] != "off":
+        write_timings(directory, results, batches, plan)
+
+    metadata = {
+        "images": len(set(images) | set(plan["blocked"].values())),
+        "jobs": len(plan["batches"]),
+        "batches": batches,
+        "planned_scripts": plan["scripts"],
+    }
 
     return report(
         results,
@@ -190,7 +253,7 @@ def summarize(directory, status, summary_mode="auto"):
         plan["locked"],
         issues=issues,
         warnings=warnings,
-        summary_mode=summary_mode,
+        summary_mode=summary_mode or plan["config"]["summary"]["mode"],
         metadata=metadata,
     )
 
@@ -199,7 +262,7 @@ if __name__ == "__main__":
     directory, status = sys.argv[1:]
 
     try:
-        sys.exit(summarize(Path(directory), status, os.getenv("SUMMARY_MODE", "auto")))
+        sys.exit(summarize(Path(directory), status))
     except (OSError, ValueError, KeyError, TypeError) as error:
         if summary := os.getenv("GITHUB_STEP_SUMMARY"):
             with Path(summary).open("a") as stream:

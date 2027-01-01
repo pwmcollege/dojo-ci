@@ -1,86 +1,10 @@
 name: Run tests
-description: Dojo test runner
+description: Execute a planned dojo batch
 
 inputs:
-  dojo-path:
-    description: Dojo path
-    required: false
-    default: .
-
-  dojo-ci-path:
-    description: dojo-ci path
-    required: false
-    default: .dojo-ci
-
-  since:
-    description: Base ref
-    required: false
-    default: ""
-
-  only:
-    description: Challenge IDs
-    required: false
-    default: ""
-
   batch:
     description: Matrix job ID
-    required: false
-    default: ""
-
-  attempts:
-    description: Maximum attempts per test
-    required: false
-    default: "5"
-
-  workers:
-    description: Workers per runner
-    required: false
-    default: "0"
-
-  tests-dir:
-    description: Test directory
-    required: false
-    default: tests
-
-  require-solve:
-    description: Require private tests
-    required: false
-    default: "false"
-
-  test-timeout:
-    description: Test timeout in seconds
-    required: false
-    default: "600"
-
-  init-timeout:
-    description: Initialization timeout in seconds
-    required: false
-    default: "30"
-
-  pull-policy:
-    description: Image pull policy
-    required: false
-    default: missing
-
-  disk-cleanup:
-    description: Hosted Linux SDK cleanup policy
-    required: false
-    default: never
-
-  disk-reserve-gib:
-    description: Reserved disk space in GiB
-    required: false
-    default: "0"
-
-  summary-mode:
-    description: Summary detail level
-    required: false
-    default: auto
-
-  retention-days:
-    description: Log retention in days
-    required: false
-    default: "7"
+    required: true
 
 runs:
   using: composite
@@ -88,61 +12,8 @@ runs:
     - name: Run tests
       shell: bash
       env:
-        DOJO_CI_PATH: ${{ inputs.dojo-ci-path }}
-        DOJO_PATH: ${{ inputs.dojo-path }}
-        SINCE: ${{ inputs.since }}
-        ONLY: ${{ inputs.only }}
         BATCH: ${{ inputs.batch }}
-        ATTEMPTS: ${{ inputs.attempts }}
-        WORKERS: ${{ inputs.workers }}
-        TESTS_DIR: ${{ inputs.tests-dir }}
-        REQUIRE_SOLVE: ${{ inputs.require-solve }}
-        TEST_TIMEOUT: ${{ inputs.test-timeout }}
-        INIT_TIMEOUT: ${{ inputs.init-timeout }}
-        PULL_POLICY: ${{ inputs.pull-policy }}
-        DISK_CLEANUP: ${{ inputs.disk-cleanup }}
-        DISK_RESERVE_GIB: ${{ inputs.disk-reserve-gib }}
-        SUMMARY_MODE: ${{ inputs.summary-mode }}
-        RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        RESULTS: ${{ runner.temp }}/dojo-ci-results
       run: |
-        set -euo pipefail
-
-        args=(
-          "$DOJO_PATH"
-          --attempts "$ATTEMPTS"
-          --workers "$WORKERS"
-          --tests-dir "$TESTS_DIR"
-          --init-timeout "$INIT_TIMEOUT"
-          --timeout "$TEST_TIMEOUT"
-          --pull-policy "$PULL_POLICY"
-          --disk-cleanup "$DISK_CLEANUP"
-          --disk-reserve-gib "$DISK_RESERVE_GIB"
-          --summary-mode "$SUMMARY_MODE"
-          --only "$ONLY"
-          --results "$RESULTS"
-        )
-
-        if [ -n "$BATCH" ]; then
-          args+=(--batch "$RUNNER_TEMP/dojo-ci-plan/plan.json" "$BATCH")
-        fi
-
-        if [ -n "$SINCE" ]; then
-          args+=(--since "$SINCE")
-        fi
-
-        if [ "$REQUIRE_SOLVE" = "true" ]; then
-          args+=(--require-solve)
-        fi
-
-        "$DOJO_CI_PATH/bin/solve.sh" "${args[@]}"
-
-    - name: Upload logs
-      if: always()
-      uses: actions/upload-artifact@v7
-      with:
-        name: dojo-ci-logs${{ inputs.batch && format('-{0}', inputs.batch) || '' }}
-        overwrite: ${{ inputs.batch != '' }}
-        path: ${{ runner.temp }}/dojo-ci-results
-        if-no-files-found: ignore
-        retention-days: ${{ inputs.retention-days }}
+        "$GITHUB_ACTION_PATH/../../bin/solve.sh" dojo \
+          --batch "$RUNNER_TEMP/dojo-ci-plan/plan.json" "$BATCH" \
+          --results "$RUNNER_TEMP/dojo-ci-results"

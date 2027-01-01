@@ -351,3 +351,210 @@ class PullTests(unittest.TestCase):
                 self.assertFalse(data["cleanup"])
 
         self.command.assert_not_called()
+
+
+class RegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.descriptor = {
+            "digest": "sha256:fixture",
+            "platform": {"os": "linux", "architecture": "amd64"},
+        }
+        self.layers = {
+            "config": {"size": 123},
+            "layers": [{"digest": "layer", "size": 1000}],
+        }
+
+    def test_duplicate_reference_inspected_once_using_requested_platform(self):
+        index = {
+            "manifests": [
+                {"platform": {"os": "linux", "architecture": "arm64"}},
+                self.descriptor,
+            ]
+        }
+        image = {"Descriptor": self.descriptor, "OCIManifest": self.layers}
+
+        with patch.object(
+            images, "docker_output", side_effect=[json.dumps(index), json.dumps(image)]
+        ) as read:
+            results = images.inspect_images([IMAGE, IMAGE, IMAGE])
+
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(read.call_args_list[0].args[-1], IMAGE)
+        read.assert_called_with(
+            "manifest", "inspect", "--verbose", "ghcr.io/example/fixture@sha256:fixture"
+        )
+
+        self.assertEqual(list(results), [IMAGE])
+        self.assertEqual(results[IMAGE]["status"], "available")
+        self.assertEqual(results[IMAGE]["digest"], "sha256:fixture")
+        self.assertEqual(results[IMAGE]["estimate_bytes"], 1123)
+        self.assertEqual(results[IMAGE]["platform"], "linux/amd64")
+        self.assertIsNone(results[IMAGE]["error"])
+        self.assertIsNone(results[IMAGE]["warning"])
+
+    def test_buildx_single_platform_descriptor_pins_digest_before_layer_lookup(self):
+        descriptor = json.dumps(self.descriptor)
+        manifest = json.dumps(
+            {"SchemaV2Manifest": self.layers, "Descriptor": self.descriptor}
+        )
+
+        with patch.object(
+            images, "docker_output", side_effect=[descriptor, manifest]
+        ) as read:
+            result = images.inspect_registry("registry:5000/demo/image:v1")
+
+        self.assertEqual(result["estimate_bytes"], 1123)
+        read.assert_called_with(
+            "manifest",
+            "inspect",
+            "--verbose",
+            "registry:5000/demo/image@sha256:fixture",
+        )
+
+    def test_cli_without_buildx_uses_verbose_registry_response(self):
+        missing_plugin = subprocess.CalledProcessError(1, "buildx")
+        verbose = [
+            {"Descriptor": {"platform": {"os": "linux", "architecture": "arm64"}}},
+            {"Descriptor": self.descriptor, "SchemaV2Manifest": self.layers},
+        ]
+
+        with patch.object(
+            images, "docker_output", side_effect=[missing_plugin, json.dumps(verbose)]
+        ):
+            info = images.inspect_registry(IMAGE)
+
+        self.assertEqual(info["status"], "available")
+        self.assertEqual(info["digest"], "sha256:fixture")
+        self.assertEqual(info["estimate_bytes"], 1123)
+
+    def test_single_platform_mismatch_is_not_runnable(self):
+        self.descriptor["platform"]["architecture"] = "arm64"
+        verbose = {"Descriptor": self.descriptor, "OCIManifest": self.layers}
+
+        with patch.object(images, "manifest", return_value=verbose):
+            info = images.inspect_registry(IMAGE)
+
+        self.assertEqual(info["status"], "unsupported")
+        self.assertIn("linux/amd64", info["error"])
+
+    def test_incomplete_metadata_does_not_prevent_pull(self):
+        for data in (
+            {"manifests": [{"platform": {}}]},
+            {"manifests": [{"platform": {"os": "linux", "architecture": "arm64"}}, {}]},
+            {"manifests": [{"platform": {"os": "unknown", "architecture": "unknown"}}]},
+            {"config": {"size": 1}, "layers": [{"size": -2, "digest": "x"}]},
+            {"config": {"size": True}, "layers": []},
+            None,
+        ):
+            with (
+                self.subTest(data=data),
+                patch.object(images, "manifest", return_value=data),
+            ):
+                info = images.inspect_registry(IMAGE)
+                self.assertIsNone(info["error"])
+                self.assertIsNotNone(info["warning"])
+                self.assertEqual(info["status"], "unknown")
+
+    def test_ambiguous_registry_errors_defer_to_pull(self):
+        for reason in (
+            "unauthorized",
+            "access denied: no such manifest",
+            "403 Forbidden",
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+            "request timeout",
+            "auth endpoint 404 Not Found",
+        ):
+            error = subprocess.CalledProcessError(1, "manifest", stderr=reason)
+
+            with (
+                self.subTest(reason=reason),
+                patch.object(images, "manifest", side_effect=error),
+            ):
+                info = images.inspect_registry(IMAGE)
+                self.assertEqual(info["status"], "unknown")
+                self.assertIsNone(info["error"])
+                self.assertIsNotNone(info["warning"])
+
+    def test_registry_timeouts_defer_to_pull(self):
+        with patch.object(
+            images, "manifest", side_effect=subprocess.TimeoutExpired("docker", 60)
+        ):
+            info = images.inspect_registry(IMAGE)
+
+        self.assertEqual(info["status"], "unknown")
+        self.assertIsNone(info["error"])
+        self.assertTrue(info["warning"])
+
+    def test_missing_tag_does_not_block_unrelated_image(self):
+        def inspect(image):
+            if image == IMAGE:
+                raise subprocess.CalledProcessError(
+                    1, "manifest", stderr="no such manifest: " + IMAGE
+                )
+            return self.layers
+
+        with patch.object(images, "manifest", side_effect=inspect):
+            results = images.inspect_images([IMAGE, "other"])
+
+        self.assertEqual(results[IMAGE]["status"], "missing")
+        self.assertIn(IMAGE, results[IMAGE]["error"])
+        self.assertEqual(results["other"]["status"], "available")
+
+        with (
+            patch.object(images, "docker_output") as docker,
+            self.assertRaises(images.ImageError),
+        ):
+            images.ensure_image(IMAGE, metadata=results[IMAGE])
+
+        docker.assert_not_called()
+
+    def test_worker_uses_planned_digest_without_second_registry_query(self):
+        info = {"digest": "sha256:fixture", "estimate_bytes": 200}
+        reference = "ghcr.io/example/fixture@sha256:fixture"
+
+        with (
+            patch.object(images, "download_size") as inspect,
+            patch.object(images, "inspect_image", return_value="sha256:image") as local,
+            patch.object(
+                images, "exit_snapshot", side_effect=[snapshot(700), snapshot(200)]
+            ),
+            patch.object(subprocess, "run") as pull,
+        ):
+            result = images.ensure_image(IMAGE, pull_policy="always", metadata=info)
+
+        inspect.assert_not_called()
+        self.assertEqual(pull.call_args.args[0][-1], reference)
+        local.assert_called_once_with(reference)
+        self.assertEqual(result["reference"], reference)
+        self.assertEqual(result["image"], IMAGE)
+        self.assertEqual(result["digest"], "sha256:fixture")
+        self.assertEqual(result["estimate_bytes"], 200)
+        self.assertEqual(result["disk_bytes"], 500)
+        self.assertEqual(result["peak_bytes"], 500)
+
+    def test_unknown_registry_metadata_does_not_trigger_worker_reprobe(self):
+        with (
+            patch.object(images, "download_size") as inspect,
+            patch.object(images, "exit_snapshot", return_value=snapshot(700)),
+        ):
+            result = images.check_space(IMAGE, metadata={"status": "unknown"})
+
+        inspect.assert_not_called()
+        self.assertIsNone(result["estimate_bytes"])
+        self.assertEqual(result["reference"], IMAGE)
+
+    def test_warm_digest_needs_no_transfer(self):
+        info = {"digest": "sha256:fixture", "estimate_bytes": 650, "disk_bytes": 900}
+
+        with (
+            patch.object(images, "inspect_image", return_value="sha256:image") as local,
+            patch.object(images, "exit_snapshot", return_value=snapshot(350)),
+            patch.object(images, "pull_image") as pull,
+        ):
+            result = images.ensure_image(IMAGE, metadata=info)
+
+        local.assert_called_once_with("ghcr.io/example/fixture@sha256:fixture")
+        pull.assert_not_called()
+        self.assertEqual(result["estimate_bytes"], 0)
+        self.assertEqual(result["estimated_disk_bytes"], 0)

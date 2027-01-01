@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from http.client import HTTPException
+from pathlib import Path
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -47,6 +48,10 @@ def last_successful_push():
                 continue
 
             if run["event"] == "push" and run["conclusion"] == "success":
+                if run.get("id") and (output := os.getenv("GITHUB_OUTPUT")):
+                    with Path(output).open("a") as stream:
+                        print(f"previous={run['id']}", file=stream)
+
                 return run["head_sha"]
 
         if 'rel="next"' not in links:

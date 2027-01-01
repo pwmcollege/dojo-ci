@@ -64,37 +64,20 @@ class RunnerTests(unittest.TestCase):
 
         return self.run_command(command, expected)
 
-    def run_action(self, expected=0, **overrides):
-        action = yaml.safe_load((REPO / "actions/solve/action.yml").read_text())
-        script = action["runs"]["steps"][0]["run"]
+    def configure(self, settings):
+        path = self.dojo / ".github/dojo-ci/config.yml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(settings))
 
-        defaults = {
-            name.upper().replace("-", "_"): item["default"]
-            for name, item in action["inputs"].items()
-        }
-        defaults["DOJO_CI_PATH"] = str(self.root)
-        defaults["DOJO_PATH"] = str(self.dojo)
-        defaults.update(overrides)
-
-        return self.run_command(
-            ["bash", "-c", script], expected, RESULTS=str(self.results), **defaults
-        )
-
-    def test_workflow_retry_and_timeout_inputs(self):
+    def test_configuration_instead_of_workflow_runtime_inputs(self):
         path = REPO / ".github/workflows/solve.yml"
         workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-        inputs = workflow["on"]["workflow_call"]["inputs"]
-        steps = workflow["jobs"]["test"]["steps"]
-        run = next(
-            step for step in steps if step.get("uses") == "./.dojo-ci/actions/solve"
-        )
+        inputs = workflow["on"]["workflow_call"].get("inputs", {})
 
-        self.assertEqual(inputs["attempts"]["default"], "5")
-        self.assertEqual(inputs["test-timeout"]["default"], "600")
-        self.assertEqual(run["with"]["attempts"], "${{ inputs.attempts }}")
-        self.assertEqual(run["with"]["test-timeout"], "${{ inputs.test-timeout }}")
+        for option in ("attempts", "init-timeout", "test-timeout", "workers"):
+            self.assertNotIn(option, inputs)
 
-    def test_action_with_default_options(self):
+    def test_default_options(self):
         self.script(
             "boot-and-run.sh",
             """
@@ -104,7 +87,7 @@ class RunnerTests(unittest.TestCase):
             """,
         )
 
-        output = self.run_action()
+        output = self.run_suite()
 
         self.assertIn("Max attempts: 5", output)
         self.assertIn("0 solved, 1 checked", output)
@@ -116,12 +99,12 @@ class RunnerTests(unittest.TestCase):
 
         self.assertEqual((self.dojo / "timeouts").read_text().splitlines(), ["600"] * 5)
 
-    def test_action_init_and_image_overrides(self):
+    def test_config_init_and_image_overrides(self):
         self.script(
             "docker",
             """
             if [ "$1" = pull ]; then
-                echo pulled > "$DOJO_PATH/pull"
+                echo pulled > "$(dirname "$0")/pull"
             fi
             """,
         )
@@ -134,27 +117,30 @@ class RunnerTests(unittest.TestCase):
             """,
         )
 
-        self.run_action(
-            PULL_POLICY="always",
-            INIT_TIMEOUT="45",
-            TEST_TIMEOUT="75",
-            SUMMARY_MODE="compact",
+        self.configure(
+            {
+                "images": {"pull-policy": "always"},
+                "runtime": {"init-timeout": 45, "test-timeout": 75},
+                "summary": {"mode": "compact"},
+            }
         )
 
-        self.assertTrue((self.dojo / "pull").exists())
-        self.assertNotIn("Solve time by challenge", self.summary.read_text())
+        self.run_suite()
+        self.assertTrue((self.bin / "pull").exists())
+        self.assertNotIn("Tests (", self.summary.read_text())
 
-    def test_action_retry_and_timeout_overrides(self):
+    def test_config_retry_and_timeout_overrides(self):
         self.script("boot-and-run.sh", 'echo "$TEST_TIMEOUT" >> "$1/timeouts"\nexit 1')
-
-        self.run_action(expected=1, ATTEMPTS="3", TEST_TIMEOUT="120")
+        self.configure({"runtime": {"attempts": 3, "test-timeout": 120}})
+        self.run_suite(expected=1)
 
         self.assertEqual((self.dojo / "timeouts").read_text().splitlines(), ["120"] * 3)
 
     def test_worker_override(self):
         self.script("boot-and-run.sh", 'echo checked > "$VERDICT_FILE"')
+        self.configure({"scheduler": {"workers": 2}})
 
-        self.assertIn("Max workers: 2", self.run_action(WORKERS="2"))
+        self.assertIn("Max workers: 2", self.run_suite())
         self.assertIn("Max workers: 1", self.run_suite("--workers", "1"))
         self.assertIn(
             "Invalid worker count", self.run_suite("--workers", "-1", expected=2)
@@ -220,11 +206,186 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("🟢 Solved **1**", summary)
         self.assertIn("Flaky tests **1**", summary)
         self.assertIn("Tests (4)", summary)
-        self.assertIn("| `test_startup` | 🟡 Checked (flaky) | 2 |", summary)
+        self.assertIn(
+            "<td><code>test_startup</code></td><td>🟡 Checked (flaky)</td><td>2</td>",
+            summary,
+        )
         self.assertEqual(len((self.results / "tests.tsv").read_text().splitlines()), 4)
 
-        log = self.results / "logs/demo~one.test_startup.attempt-1.log"
+        log = self.results / "logs/demo~one.public.test_startup.attempt-1.log"
         self.assertEqual(log.read_text(), "first failure\n")
+
+    def test_private_checks_and_solves_inherit_separate_timeouts(self):
+        private = self.dojo / ".github/tests/private/demo/one"
+        private.mkdir(parents=True)
+        (private / "test").touch()
+        (private / "solve").touch()
+        (private / "solve_slow").touch()
+
+        self.configure(
+            {
+                "runtime": {"test-timeout": 15, "init-timeout": 0},
+                "modules": {
+                    "demo": {
+                        "solve-timeout": 3600,
+                        "challenges": {
+                            "one": {
+                                "solves": {"solve_slow": {"timeout": 0, "attempts": 2}}
+                            }
+                        },
+                    }
+                },
+            }
+        )
+
+        self.script(
+            "boot-and-run.sh",
+            """
+            test "$INIT_TIMEOUT" = 0
+            echo "$TEST_SCOPE $TEST_TIMEOUT" >> "$1/calls"
+
+            if [ "$6" = - ]; then
+                echo "$TEST_SCOPE"
+                echo "script 0.80" > "$TIMING_FILE"
+                echo checked > "$VERDICT_FILE"
+                exit 0
+            fi
+
+            if [ "${6##*/}" = solve_slow ] && [ ! -e "$1/retried" ]; then
+                touch "$1/retried"
+                echo "script 0.70" > "$TIMING_FILE"
+                exit 1
+            fi
+
+            echo "init 0.56" > "$TIMING_FILE"
+            echo "script 0.02" >> "$TIMING_FILE"
+            echo "cleanup 0.13" >> "$TIMING_FILE"
+            echo solved > "$VERDICT_FILE"
+            """,
+        )
+
+        self.run_suite("--only", "demo/one", "--require-solve")
+
+        self.assertEqual(
+            (self.dojo / "calls").read_text().splitlines(),
+            ["public 15", "private 15", "private 3600", "private 0", "private 0"],
+        )
+
+        for scope in ("public", "private"):
+            log = self.results / f"logs/demo~one.{scope}.test.log"
+            self.assertEqual(log.read_text().strip(), scope)
+
+        data = json.loads((self.results / "summary.json").read_text())
+        self.assertAlmostEqual(data["solve_seconds"], 0.04)
+        self.assertEqual(data["totals"]["flaky"], 1)
+
+        scripts = data["results"][0]["tests"]
+        self.assertEqual(
+            [case["verdict"] for case in scripts],
+            ["checked", "checked", "solved", "solved"],
+        )
+
+        first, second = scripts[-1]["details"]
+        self.assertEqual(first["verdict"], "failed")
+        self.assertEqual(first["script"], 0.7)
+        self.assertIsNone(first["init"])
+        self.assertEqual(second["init"], 0.56)
+        self.assertEqual(second["script"], 0.02)
+        self.assertEqual(second["cleanup"], 0.13)
+
+    def test_zero_cli_timeout_does_not_restore_defaults(self):
+        self.script(
+            "boot-and-run.sh",
+            """
+            test "$TEST_TIMEOUT" = 0
+            test "$INIT_TIMEOUT" = 0
+            echo checked > "$VERDICT_FILE"
+            """,
+        )
+
+        self.run_suite("--only", "demo/one", "--timeout", "0", "--init-timeout", "0")
+
+    def test_stage_timer_excludes_docker_startup_and_transport(self):
+        (self.dojo / "demo/one").mkdir(parents=True)
+        self.public.write_text("#!/bin/sh\necho 'script 1800' >&2\nsleep 0.03\n")
+        self.public.chmod(0o755)
+
+        minimal = self.root / "minimal"
+        minimal.mkdir()
+        (minimal / "sleep").symlink_to(shutil.which("sleep"))
+
+        self.script(
+            "docker",
+            """
+            case "$1 $2" in
+                "run -d")
+                    for arg do last=$arg; done
+                    echo "$last" > "$RUN/lifetime"
+                    ;;
+                "cp -")
+                    cat > /dev/null
+                    ;;
+                "exec -i")
+                    cat > /dev/null
+                    ;;
+                "exec -u")
+                    sleep 0.2
+                    shift 6
+                    shell=$(command -v bash)
+                    if [ "$MINIMAL" = yes ]; then
+                        PATH="$RUN/minimal"
+                    fi
+                    exec "$shell" "$2" "$3" "$4" "$5" "$SCRIPT"
+                    ;;
+                exec*)
+                    if [ "$3" = sh ]; then echo 0; fi
+                    ;;
+            esac
+            """,
+        )
+
+        for init, timeout, lifetime in (
+            (30, 0, "infinity"),
+            (0, 0, "infinity"),
+            (0, 60, "infinity"),
+            (30, 3600, "3930"),
+        ):
+            with self.subTest(init=init, timeout=timeout):
+                timings = self.root / "timings"
+                timings.unlink(missing_ok=True)
+                command = [
+                    self.bin / "boot-and-run.sh",
+                    self.dojo,
+                    "demo",
+                    "one",
+                    "example",
+                    "false",
+                    "-",
+                    self.public,
+                ]
+
+                self.run_command(
+                    command,
+                    RUN=str(self.root),
+                    SCRIPT=str(self.public),
+                    MINIMAL="yes" if not init and not timeout else "no",
+                    TIMING_FILE=str(timings),
+                    INIT_TIMEOUT=str(init),
+                    TEST_TIMEOUT=str(timeout),
+                )
+
+                self.assertEqual((self.root / "lifetime").read_text().strip(), lifetime)
+                durations = {
+                    name: float(value)
+                    for name, value in (
+                        line.split() for line in timings.read_text().splitlines()
+                    )
+                }
+
+                self.assertNotIn("init", durations)
+                self.assertIn("cleanup", durations)
+                self.assertGreaterEqual(durations["script"], 0.025)
+                self.assertLess(durations["script"], 0.2)
 
     def test_one_failed_test_fails_the_challenge(self):
         (self.public.parent / "test_broken").touch()
@@ -243,8 +404,12 @@ class RunnerTests(unittest.TestCase):
 
         summary = self.summary.read_text()
         self.assertIn("🔴 Failed **1**", summary)
-        self.assertIn("| `test_broken` | 🔴 Failed | 2 |", summary)
-        self.assertIn("| `test` | 🟡 Checked | 1 |", summary)
+        self.assertIn(
+            "<td><code>test_broken</code></td><td>🔴 Failed</td><td>2</td>", summary
+        )
+        self.assertIn(
+            "<td><code>test</code></td><td>🟡 Checked</td><td>1</td>", summary
+        )
         self.assertNotIn("Flaky tests", summary)
 
     def test_named_test_symlink_selects_all_dependents(self):
@@ -278,8 +443,9 @@ class RunnerTests(unittest.TestCase):
         summary = self.summary.read_text()
 
         self.assertIn("0 solved, 1 checked, 0 failed, 1 untested", output)
-        self.assertIn("| `demo/one` | 🟡 Checked", summary)
-        self.assertIn("| `demo/two` | ⚪ No test | n/a |", summary)
+        self.assertIn("<td><code>demo/one</code></td><td>Public</td>", summary)
+        self.assertNotIn("Solve time by", summary)
+        self.assertIn("| `demo/two` | ⚪ No test |", summary)
 
     def test_matrix_worker_only_writes_its_own_results(self):
         self.run_suite("--plan-only", "--only", "demo/one")
@@ -301,11 +467,12 @@ class RunnerTests(unittest.TestCase):
 
         for field, value, message in (
             ("image", "other:tag", "Image differs"),
-            ("tests", {"demo/one": ["test_missing"]}, "Tests differ"),
+            ("tests", {"demo/one": ["public/test_missing"]}, "Tests differ"),
             ("privileged", ["demo/one"], "Runtime settings differ"),
         ):
             with self.subTest(field=field):
                 data["details"]["1"] = {**expected, field: value}
+                data["scripts"] = data["details"]["1"]["tests"]
                 path.write_text(json.dumps(data))
                 output = self.run_suite("--batch", path, "1", expected=1)
                 self.assertIn(message, output)
@@ -450,9 +617,9 @@ class RunnerTests(unittest.TestCase):
         summary = self.summary.read_text()
 
         self.assertIn("0 solved, 1 checked, 1 failed, 0 untested", output)
-        self.assertIn("| `demo` | 1 / 2 |", summary)
+        self.assertNotIn("Solve time by", summary)
         self.assertIn("**Failed**\n\n- `demo/one`", summary)
-        self.assertIn("| `demo/two` | 🟡 Checked", summary)
+        self.assertIn("<td><code>demo/two</code></td><td>Public</td>", summary)
 
     def test_changed_test_under_a_custom_root(self):
         tests = self.dojo / ".github/tests"
@@ -519,7 +686,7 @@ class RunnerTests(unittest.TestCase):
         )
 
         summary = self.summary.read_text()
-        self.assertIn("Missing private tests", summary)
+        self.assertIn("Missing private solves", summary)
         self.assertIn("🟡 Checked **1**", summary)
         self.assertIn("🟢 Solved **1**", summary)
         self.assertIn("🟠 No result **0**", summary)

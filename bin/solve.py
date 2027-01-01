@@ -2,22 +2,26 @@
 
 import argparse
 import json
-import math
 import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic, time
 
 from affected import affected
-from batches import load_plan, verify_assignment, write_plan
-from images import ImageError, exit_snapshot
+from batches import assigned_tasks, load_plan, write_plan
+from config import Config, load_config
+from history import apply_measurements, read_history
+from images import ImageError, exit_snapshot, inspect_images
 from manifest import load_specs
 from matrix import Checkpoint
-from plan import Plan, selected_tasks, write_lines
+from plan import Plan, discover_tests, selected_tasks, write_lines
 from report import Result, report
 from runner import Runner, check_runtime, prepare_images, worker_count
+from storage import track_storage
 
 
 def challenge_keys(values):
@@ -31,69 +35,134 @@ def parse_args():
     )
     parser.add_argument("dojo", type=Path, help="Dojo path")
     parser.add_argument("--results", type=Path, help="Results directory")
-    parser.add_argument("--tests-dir", type=Path, default=Path("tests"))
+    parser.add_argument(
+        "--tests-dir", action="append", type=Path, help="Test directory"
+    )
     parser.add_argument("--since", metavar="REF", help="Base ref")
     parser.add_argument(
         "--only", action="append", default=[], metavar="MODULE/CHALLENGE"
     )
-    parser.add_argument(
-        "--require-solve", action="store_true", help="Require private tests"
+    parser.add_argument("--require-solve", action="store_true", default=None)
+    parser.add_argument("--explain", action="store_true", help="Print scheduling costs")
+    parser.add_argument("--history", type=Path, help="Local timing history")
+
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--validate", action="store_true", help="Check manifests and settings"
     )
+    mode.add_argument("--plan-only", action="store_true", help="Generate matrix")
+    mode.add_argument("--batch", nargs=2, metavar=("PLAN", "ID"), help="Matrix job")
 
     matrix = parser.add_argument_group("matrix")
-    matrix.add_argument("--plan-only", action="store_true", help="Generate matrix")
-    matrix.add_argument("--batch", nargs=2, metavar=("PLAN", "ID"), help="Matrix job")
     matrix.add_argument(
         "--isolate", action="append", default=[], metavar="MODULE/CHALLENGE"
     )
+    matrix.add_argument("--max-parallel", type=int, help="Concurrent jobs")
+    matrix.add_argument("--target-jobs", type=int)
+    matrix.add_argument("--challenges-per-job", type=int)
     matrix.add_argument(
-        "--max-parallel", type=int, default=0, help="Concurrent jobs (0 for 8)"
-    )
-    matrix.add_argument("--target-jobs", type=int, default=0)
-    matrix.add_argument("--challenges-per-job", type=int, default=0)
-    matrix.add_argument(
-        "--timeout-minutes", type=int, default=60, help="Job timeout (0 for auto)"
+        "--timeout-minutes", type=int, help="Job timeout (0 for GitHub default)"
     )
     matrix.add_argument("--expect-unlock", action="store_true", help=argparse.SUPPRESS)
     matrix.add_argument("--missing-key", action="store_true", help=argparse.SUPPRESS)
+    matrix.add_argument("--workflow", action="store_true", help=argparse.SUPPRESS)
 
     run = parser.add_argument_group("execution")
-    run.add_argument("--attempts", type=int, default=5, help="Max attempts per test")
+    run.add_argument("--attempts", type=int, help="Max attempts per script")
+    run.add_argument("--workers", type=int, help="Concurrent challenges")
+    run.add_argument("--init-timeout", type=int, metavar="SECONDS")
     run.add_argument(
-        "--workers", type=int, default=0, help="Concurrent challenges (0 for auto)"
+        "--timeout", "--test-timeout", dest="test_timeout", type=int, metavar="SECONDS"
     )
-    run.add_argument("--init-timeout", type=int, default=30, metavar="SECONDS")
-    run.add_argument("--timeout", type=int, default=600, metavar="SECONDS")
-    run.add_argument("--pull-policy", choices=("missing", "always"), default="missing")
-    run.add_argument(
-        "--disk-cleanup", choices=("auto", "always", "never"), default="never"
-    )
-    run.add_argument("--disk-reserve-gib", type=float, default=0)
-    run.add_argument("--summary-mode", choices=("auto", "compact"), default="auto")
+    run.add_argument("--solve-timeout", type=int, metavar="SECONDS")
+    run.add_argument("--pull-policy", choices=("missing", "always"))
+    run.add_argument("--disk-cleanup", choices=("auto", "always", "never"))
+    run.add_argument("--disk-reserve-gib", type=float)
+    run.add_argument("--summary-mode", choices=("auto", "compact", "full"))
 
     args = parser.parse_args()
+    args.dojo = args.dojo.resolve()
     args.only = challenge_keys(args.only)
     args.isolate = challenge_keys(args.isolate)
 
-    if args.attempts < 1:
-        parser.error("Invalid attempt count")
-
-    if args.workers < 0:
+    if args.workers is not None and args.workers < 0:
         parser.error("Invalid worker count")
-
-    if args.timeout < 1 or args.init_timeout < 1 or args.timeout_minutes < 0:
-        parser.error("Invalid timeout")
-
-    if args.max_parallel < 0:
-        parser.error("Invalid max-parallel")
-
-    if not math.isfinite(args.disk_reserve_gib) or args.disk_reserve_gib < 0:
-        parser.error("Invalid disk-reserve-gib")
 
     return args
 
 
-def select(args, specs, results):
+def overrides(config, args):
+    options = {
+        "runtime": (
+            "init_timeout",
+            "test_timeout",
+            "solve_timeout",
+            "timeout_minutes",
+            "attempts",
+            "require_solve",
+        ),
+        "scheduler": ("max_parallel", "target_jobs", "challenges_per_job", "workers"),
+        "storage": ("disk_cleanup", "disk_reserve_gib"),
+        "images": ("pull_policy",),
+    }
+    data = config.model_dump(by_alias=True)
+
+    for section, keys in options.items():
+        for key in keys:
+            value = getattr(args, key)
+            if value is not None:
+                data[section][key.replace("_", "-")] = value
+
+    if args.tests_dir:
+        data["tests-dir"] = args.tests_dir
+    if args.summary_mode:
+        data["summary"]["mode"] = args.summary_mode
+
+    return Config.model_validate(data)
+
+
+def configuration(args):
+    errors = []
+    try:
+        config = overrides(load_config(args.dojo), args)
+    except ValueError as error:
+        errors.append(str(error))
+        config = Config()
+
+    try:
+        specs = load_specs(args.dojo, config.manifest.mode, validate_dirs=args.validate)
+    except SystemExit as error:
+        errors.append(str(error))
+
+    if errors:
+        raise ValueError("\n".join(errors))
+
+    names = None
+    if args.validate:
+        roots = [args.dojo / path for path in config.tests_dir]
+        names = {}
+        for key in specs:
+            try:
+                names[key] = [test.path.name for test in discover_tests(roots, key)]
+            except ValueError as error:
+                errors.append(str(error))
+
+    try:
+        config.validate_references(specs, names)
+    except ValueError as error:
+        errors.append(str(error))
+
+    for key in args.isolate:
+        if key not in specs:
+            errors.append(f"Unknown challenge: {key}")
+
+    if errors:
+        raise ValueError("\n".join(errors))
+
+    return config, specs
+
+
+def select(args, specs, results, config):
     if args.only:
         print("Explicit challenge selection")
         return args.only
@@ -102,17 +171,33 @@ def select(args, specs, results):
         print("Full suite")
         return list(specs)
 
-    changed = subprocess.check_output(
-        ["git", "diff", "--name-only", "--relative", args.since, "--", "."],
+    paths = subprocess.check_output(
+        [
+            "git",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--relative",
+            args.since,
+            "--",
+            ".",
+        ],
         cwd=args.dojo,
         text=True,
-    ).splitlines()
-
+    )
+    changed = paths.rstrip("\0").split("\0") if "\0" in paths else paths.splitlines()
     write_lines(results / "changed.txt", changed)
 
-    selected, reason = affected(args.dojo, specs.values(), changed, str(args.tests_dir))
+    selected, reason = affected(
+        args.dojo,
+        specs.values(),
+        changed,
+        config.tests_dir,
+        since=args.since,
+        config=config,
+    )
     print(f"Affected {len(selected)}/{len(specs)} ({reason or args.since})")
-
     return selected
 
 
@@ -141,38 +226,46 @@ def prepare_results(directory):
         (directory / name).unlink(missing_ok=True)
 
 
-def execute(args, directory, plan, total, workers, checkpoint=None):
-    print(f"Max workers: {workers}  Max attempts: {args.attempts}")
+def execute(args, directory, plan, total, workers, config, checkpoint, probes):
+    runtime = config.runtime
+    print(f"Max workers: {workers}  Max attempts: {runtime.attempts}")
 
-    if not plan.runnable:
+    tasks = plan.runnable
+    if not tasks:
         print("No runnable tests")
 
     issues = []
     outcomes = []
-    metadata = {}
+    metadata = {"challenges": len(tasks), "workers": min(workers, len(tasks))}
     images = []
     setup_start = time()
 
     if checkpoint:
-        metadata["image"] = plan.runnable[0].image
+        metadata["image"] = tasks[0].image
         setup_start = checkpoint.started
         checkpoint.write(outcomes, issues, metadata)
 
     try:
         images = prepare_images(
-            plan.runnable,
-            pull_policy=args.pull_policy,
-            disk_cleanup=args.disk_cleanup,
-            disk_reserve_gib=args.disk_reserve_gib,
+            tasks,
+            pull_policy="always"
+            if config.cache.images == "off"
+            else config.images.pull_policy,
+            disk_cleanup=config.storage.disk_cleanup,
+            disk_reserve_gib=config.storage.disk_reserve_gib,
+            metadata=probes,
+            workers=workers,
         )
-        check_runtime(plan.runnable)
+        references = {image["image"]: image["reference"] for image in images}
+        tasks = [replace(task, image=references[task.image]) for task in tasks]
+        check_runtime(tasks)
     except ImageError as error:
         metadata.update(error.metadata)
         issues.append(str(error))
     except (OSError, subprocess.CalledProcessError) as error:
         issues.append(str(error))
 
-    if checkpoint and images:
+    if len(images) == 1:
         metadata.update(images[0])
 
     pull_seconds = sum(image["pull_seconds"] for image in images)
@@ -183,23 +276,28 @@ def execute(args, directory, plan, total, workers, checkpoint=None):
     started = monotonic()
 
     if issues:
-        outcomes.extend(Result(task.key, "missing") for task in plan.runnable)
+        outcomes.extend(Result(task.key, "missing") for task in tasks)
     else:
         runner = Runner(
-            args.dojo, directory, args.attempts, args.timeout, args.init_timeout
+            args.dojo,
+            directory,
+            runtime.attempts,
+            runtime.test_timeout,
+            runtime.init_timeout,
         )
 
-        for result in runner.run(plan.runnable, workers):
-            outcomes.append(result)
+        with track_storage(metadata):
+            for result in runner.run(tasks, workers):
+                outcomes.append(result)
 
-            if checkpoint:
-                metadata["execution_seconds"] = round(monotonic() - started, 3)
-                checkpoint.write(outcomes, issues, metadata)
+                if checkpoint:
+                    metadata["execution_seconds"] = round(monotonic() - started, 3)
+                    checkpoint.write(outcomes, issues, metadata)
 
     metadata["execution_seconds"] = round(monotonic() - started, 3)
     outcomes.extend(Result(key, "untested") for key in plan.untested)
 
-    if plan.runnable:
+    if tasks:
         metadata["exit_storage"] = exit_snapshot()
 
     if checkpoint:
@@ -215,24 +313,72 @@ def execute(args, directory, plan, total, workers, checkpoint=None):
         plan.locked,
         issues=issues,
         publish=checkpoint is None,
-        summary_mode=args.summary_mode,
+        summary_mode=config.summary.mode,
         metadata={
-            "images": len({task.image for task in plan.runnable}),
-            "jobs": int(bool(plan.runnable)),
-            "batches": {"local": metadata} if plan.runnable else {},
+            "images": len({task.image for task in tasks}),
+            "jobs": int(bool(tasks)),
+            "batches": {"local": metadata} if tasks else {},
         },
     )
 
 
+def previous_timings(args, directory, config):
+    if config.cache.history == "off":
+        return {}
+
+    path = args.history
+    previous = os.getenv("PREVIOUS_RUN")
+
+    if args.workflow and previous and not path:
+        from exchange import history as fetch_history
+
+        path = directory / "previous.json"
+        fetch_history(int(previous), path)
+
+    return read_history(path)
+
+
+def measurements(args, directory, config, tasks):
+    refs = {task.image for task in tasks}
+    mode = config.images.preflight
+    hosted_plan = args.workflow and os.getenv("GITHUB_ACTIONS") == "true"
+    preflight = mode == "always" or (mode == "auto" and hosted_plan)
+
+    # Registry and GitHub requests are independent.
+    images = {}
+    if refs and preflight:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(previous_timings, args, directory, config)
+            images = inspect_images(refs)
+            history = pending.result()
+
+        apply_measurements(history, images)
+        for info in images.values():
+            if info.get("warning"):
+                print(f"WARNING  {info['warning']}")
+    else:
+        history = previous_timings(args, directory, config)
+
+    if args.explain:
+        print(
+            f"History  Scripts {len(history.get('scripts', {}))}  "
+            f"Images {len(images)}/{len(refs)}"
+        )
+
+    return history, images
+
+
 def main():
     args = parse_args()
-    args.dojo = args.dojo.resolve()
+    config, specs = configuration(args)
+    if args.validate:
+        print(f"Valid configuration  Challenges {len(specs)}")
+        return 0
+
     directory = args.results or args.dojo.parent / "dojo-ci-results"
     directory.mkdir(parents=True, exist_ok=True)
-
-    specs = load_specs(args.dojo)
-    workers = worker_count(args.workers)
     checkpoint = None
+    probes = {}
 
     if not args.plan_only:
         prepare_results(directory)
@@ -240,60 +386,73 @@ def main():
     if args.batch:
         path, batch = args.batch
         data = load_plan(path)
-
         if batch not in data["batches"]:
-            sys.exit(f"Unknown job: {batch}")
+            raise ValueError(f"Unknown job: {batch}")
 
-        if str(args.tests_dir) != data["tests_dir"]:
-            sys.exit(f"[Job {batch}] Test directory differs from plan")
+        planned = Config.model_validate(data["config"])
+        if config.tests_dir != planned.tests_dir:
+            raise ValueError(f"[Job {batch}] Test directory differs from plan")
 
+        config = overrides(planned, args)
         selected = data["batches"][batch]
+        probes = data["images"]
         output = directory / f"results-{batch}.json"
         output.unlink(missing_ok=True)
         started = float(os.getenv("DOJO_CI_JOB_START", time()))
         checkpoint = Checkpoint(output, data["generation"], batch, started)
     else:
-        selected = select(args, specs, directory)
+        selected = select(args, specs, directory, config)
 
-    for key in args.isolate:
-        if key not in specs:
-            sys.exit(f"Unknown challenge: {key}")
-
+    workers = worker_count(config.scheduler.workers)
+    roots = [args.dojo / path for path in config.tests_dir]
     plan = Plan()
-
-    for task in selected_tasks(specs, selected, args.dojo / args.tests_dir):
+    for task in selected_tasks(specs, selected, roots, config):
         plan.add(task, expect_unlock=args.plan_only and args.expect_unlock)
 
     if args.plan_only:
-        write_plan(directory, len(specs), selected, plan, args, workers)
+        history, images = measurements(args, directory, config, plan.runnable)
+        write_plan(
+            directory,
+            len(specs),
+            selected,
+            plan,
+            args,
+            workers,
+            config,
+            history,
+            images,
+        )
         return 0
+
+    if checkpoint:
+        plan.runnable = assigned_tasks(data, batch, plan.runnable)
 
     write_lines(directory / "specs.jsonl", map(json.dumps, specs.values()))
     write_lines(directory / "selected.txt", selected)
     plan.save(directory)
 
-    if checkpoint:
-        verify_assignment(data, batch, plan.runnable)
-        # Coverage errors already belong to the final check. Keep the other
-        # challenges in this batch runnable.
-        if args.require_solve and not data["require_solve"]:
-            plan.check(require_solve=True)
-    else:
-        plan.check(args.require_solve)
+    if not checkpoint:
+        plan.check(config.runtime.require_solve)
 
     if not selected:
         print("No affected challenges")
         return 0
 
-    return execute(args, directory, plan, len(specs), workers, checkpoint)
+    return execute(
+        args, directory, plan, len(specs), workers, config, checkpoint, probes
+    )
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        code = main()
+    except (OSError, ValueError, SystemExit, subprocess.CalledProcessError) as error:
+        if isinstance(error, SystemExit) and isinstance(error.code, int):
+            raise
         if output := os.getenv("GITHUB_OUTPUT"):
             with Path(output).open("a") as stream:
                 print(f"error={' '.join(str(error).splitlines())}", file=stream)
 
         sys.exit(str(error))
+
+    sys.exit(code)

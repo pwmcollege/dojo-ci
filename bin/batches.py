@@ -1,56 +1,59 @@
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from scheduler import MATRIX_LIMIT, estimate_minutes, schedule
+from scheduler import MATRIX_LIMIT, allocate, budget_minutes
+from transfer import plan_outputs
 
-PLAN_VERSION = 2
-HOSTED_MINUTES = 360
+PLAN_VERSION = 3
 
 
 def test_names(tasks):
-    return {task.key: [test.path.name for test in task.tests] for task in tasks}
+    return {task.key: [test.identifier for test in task.tests] for task in tasks}
 
 
-def job_timeout(tasks, args, workers, batch):
-    estimate = estimate_minutes(
-        tasks,
-        workers=workers,
-        attempts=args.attempts,
-        init_timeout=args.init_timeout,
-        test_timeout=args.timeout,
-    )
+def write_plan(
+    directory, total, selected, plan, args, workers, config, history, images
+):
+    from checkout import Checkout
 
-    timeout = args.timeout_minutes or estimate
-
-    if not args.timeout_minutes and os.getenv("RUNNER_ENVIRONMENT") != "self-hosted":
-        timeout = min(estimate, HOSTED_MINUTES)
-
-    if estimate > timeout:
-        print(f"Job {batch}  Estimated budget {estimate}m  Timeout {timeout}m")
-
-    return timeout
-
-
-def write_plan(directory, total, selected, plan, args, workers):
-    jobs = schedule(
-        plan.runnable,
-        isolate=args.isolate,
-        target_jobs=args.target_jobs,
-        challenges_per_job=args.challenges_per_job,
-    )
-
-    issues = plan.coverage_issues(args.require_solve)
-
+    issues = plan.coverage_issues(config.runtime.require_solve)
     if selected and args.missing_key:
         issues.append("Missing GIT_CRYPT_KEY")
+
+    blocked = {}
+    runnable = []
+
+    for task in plan.runnable:
+        metadata = images.get(task.image, {})
+        if metadata.get("error"):
+            blocked[task.key] = task.image
+        else:
+            runnable.append(task)
+
+    for image in sorted(set(blocked.values())):
+        issues.append(images[image]["error"])
 
     for issue in issues:
         print(f"ERROR    {issue}")
 
-    images = Counter(tasks[0].image for tasks in jobs)
+    hosted = os.getenv("RUNNER_ENVIRONMENT") != "self-hosted"
+    jobs = allocate(
+        runnable,
+        config=config,
+        workers=workers,
+        isolate=args.isolate,
+        history=history,
+        images=images,
+        hosted=hosted,
+        explain=args.explain,
+    )
+
+    checkout = Checkout(args.dojo, config)
+    counts = Counter(tasks[0].image for tasks in jobs)
     shards = Counter()
     batches = {}
     details = {}
@@ -60,69 +63,73 @@ def write_plan(directory, total, selected, plan, args, workers):
         batch = str(index)
         image = tasks[0].image
         shards[image] += 1
-
-        timeout = job_timeout(tasks, args, workers, batch)
+        timeout = budget_minutes(tasks, config, workers, hosted=hosted)
         name = f"#{index:03} {image}"
 
-        if images[image] > 1:
-            name += f" ({shards[image]}/{images[image]})"
+        if counts[image] > 1:
+            name += f" ({shards[image]}/{counts[image]})"
 
+        keys = [task.key for task in tasks]
         matrix.append({"id": batch, "name": name, "timeout": timeout})
-        batches[batch] = [task.key for task in tasks]
+        batches[batch] = keys
         details[batch] = {
             "image": image,
             "tests": test_names(tasks),
             "privileged": [task.key for task in tasks if task.privileged],
             "timeout": timeout,
+            "checkout": checkout.patterns(keys),
         }
 
-        print(f"{name}  Challenges {len(tasks)}  Timeout {timeout}m")
+        limit = f"{timeout}m" if timeout else "GitHub default"
+        print(f"{name}  Challenges {len(tasks)}  Timeout {limit}")
 
-    # Keep full assignments in the artifact, separate from size-limited job outputs.
     data = {
         "version": PLAN_VERSION,
         "generation": uuid4().hex,
         "total": total,
-        "tests_dir": str(args.tests_dir),
-        "require_solve": args.require_solve,
+        "config": config.model_dump(mode="json", by_alias=True),
         "selected": sorted(selected),
         "untested": sorted(plan.untested),
+        "blocked": blocked,
         "locked": sorted(plan.locked),
         "issues": issues,
         "batches": batches,
         "details": details,
+        "scripts": test_names(runnable),
+        "images": images,
+        "history": history,
     }
 
     validate_plan(data)
+    if output := os.getenv("GITHUB_OUTPUT"):
+        outputs = (
+            plan_outputs(data, matrix)
+            if args.workflow
+            else {"matrix": json.dumps(matrix)}
+        )
+        with Path(output).open("a") as stream:
+            for key, value in outputs.items():
+                print(f"{key}={value}", file=stream)
+
     (directory / "plan.json").write_text(json.dumps(data, indent=2) + "\n")
 
-    if output := os.getenv("GITHUB_OUTPUT"):
-        with Path(output).open("a") as stream:
-            print(f"matrix={json.dumps(matrix)}", file=stream)
-
     print(
-        f"Selected {len(selected)}/{total}  Runnable {len(plan.runnable)}  "
-        f"No test {len(plan.untested)}"
+        f"Selected {len(selected)}/{total}  Runnable {len(runnable)}  "
+        f"No test {len(plan.untested)}  Blocked {len(blocked)}"
     )
+    scheduler = config.scheduler
     print(
-        f"Images {len(images)}  Jobs {len(jobs)}  Max parallel {args.max_parallel or 8}"
+        f"Images {len(counts)}  Jobs {len(jobs)}  Max parallel {scheduler.max_parallel}"
     )
 
     if jobs:
         largest = max(map(len, jobs))
-        tests = sum(len(task.tests) for task in plan.runnable)
+        tests = sum(len(task.tests) for task in runnable)
         print(f"Largest batch {largest}  Tests {tests}  Workers {workers}")
 
-    if args.target_jobs and args.target_jobs != len(jobs):
-        if len(jobs) > args.target_jobs:
-            reason = "Required jobs"
-        elif len(jobs) == MATRIX_LIMIT:
-            reason = "Matrix limit"
-        else:
-            reason = "Runnable challenges"
-
-        print(f"{reason}  Requested {args.target_jobs}  Planned {len(jobs)}")
-    elif len(jobs) == MATRIX_LIMIT:
+    if scheduler.target_jobs and scheduler.target_jobs != len(jobs):
+        print(f"Requested {scheduler.target_jobs}  Planned {len(jobs)}")
+    if len(jobs) == MATRIX_LIMIT:
         print(f"Matrix limit {MATRIX_LIMIT}  Largest batch {largest}")
 
 
@@ -130,26 +137,40 @@ def validate_plan(data):
     if data["version"] != PLAN_VERSION or not data["generation"]:
         raise ValueError("Unsupported matrix plan")
 
-    assigned = list(data["untested"])
-
-    if not isinstance(data["batches"], dict) or not isinstance(data["details"], dict):
+    batches = data["batches"]
+    if not isinstance(batches, dict) or not isinstance(data["details"], dict):
         raise TypeError("Invalid batch list")
 
-    if data["batches"].keys() != data["details"].keys():
-        raise ValueError("Missing job details")
+    if batches.keys() != data["details"].keys() or len(batches) > MATRIX_LIMIT:
+        raise ValueError("Invalid job details")
 
-    for batch, keys in data["batches"].items():
+    assigned = defaultdict(list)
+
+    for batch, keys in batches.items():
         details = data["details"][batch]
-
         if not keys or set(keys) != set(details["tests"]) or not details["image"]:
             raise ValueError(f"Invalid job assignment: {batch}")
 
-        assigned.extend(keys)
+        for key in keys:
+            tests = details["tests"][key]
+            if not tests:
+                raise ValueError(f"Empty script assignment: {batch} {key}")
+            assigned[key].extend(tests)
 
+    if assigned.keys() != data["scripts"].keys():
+        raise ValueError("Script assignments differ from plan")
+
+    for key, tests in assigned.items():
+        if len(set(tests)) != len(tests) or sorted(tests) != sorted(
+            data["scripts"][key]
+        ):
+            raise ValueError(f"Tests differ from plan: {key}")
+
+    planned = [*data["untested"], *data["blocked"], *assigned]
     if (
-        sorted(assigned) != sorted(data["selected"])
-        or len(set(assigned)) != len(assigned)
-        or len(assigned) > data["total"]
+        sorted(planned) != sorted(data["selected"])
+        or len(set(planned)) != len(planned)
+        or len(planned) > data["total"]
     ):
         raise ValueError("Challenge assignments differ from selection")
 
@@ -160,14 +181,24 @@ def load_plan(path):
     return data
 
 
-def verify_assignment(data, batch, tasks):
+def assigned_tasks(data, batch, tasks):
     expected = data["details"][batch]
-
-    if test_names(tasks) != expected["tests"]:
-        raise ValueError(f"[Job {batch}] Tests differ from plan")
 
     if {task.image for task in tasks} != {expected["image"]}:
         raise ValueError(f"[Job {batch}] Image differs from plan")
 
     if [task.key for task in tasks if task.privileged] != expected["privileged"]:
         raise ValueError(f"[Job {batch}] Runtime settings differ from plan")
+
+    scheduled = []
+    for task in tasks:
+        tests = {test.identifier: test for test in task.tests}
+        if list(tests) != data["scripts"][task.key]:
+            raise ValueError(f"[Job {batch}] Tests differ from plan")
+        subset = tuple(tests[name] for name in expected["tests"][task.key])
+        scheduled.append(replace(task, tests=subset))
+
+    if test_names(scheduled) != expected["tests"]:
+        raise ValueError(f"[Job {batch}] Tests differ from plan")
+
+    return scheduled

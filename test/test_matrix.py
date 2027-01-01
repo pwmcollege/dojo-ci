@@ -30,7 +30,7 @@ class MatrixTests(unittest.TestCase):
         path.touch()
         return path
 
-    def plan(self, count=1, *args, untested=(), shared=False):
+    def plan(self, count=1, *args, untested=(), shared=False, checks=()):
         modules = [
             {
                 "id": f"module-{index}",
@@ -43,8 +43,16 @@ class MatrixTests(unittest.TestCase):
         (self.dojo / "dojo.yml").write_text(yaml.safe_dump({"modules": modules}))
 
         for index in range(1, count + 1):
-            if index not in untested:
-                self.public_test(f"module-{index}/one")
+            if index in untested:
+                continue
+
+            key = f"module-{index}/one"
+            if index in checks:
+                self.public_test(key)
+            else:
+                path = self.dojo / "tests/private" / key / "solve"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
 
         self.outputs.write_text("")
 
@@ -95,7 +103,8 @@ class MatrixTests(unittest.TestCase):
         if verdict in ("solved", "checked", "failed") and "tests" not in row:
             row["tests"] = [
                 {
-                    "name": "test_ready",
+                    "name": "test_ready" if verdict == "checked" else "solve",
+                    "scope": "public" if verdict == "checked" else "private",
                     "verdict": verdict,
                     "seconds": 9,
                     "attempts": row["attempts"],
@@ -136,7 +145,7 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("🟢 Solved **5**", summary)
         self.assertIn("Tested **5/5**", summary)
         self.assertIn("Elapsed **13s**", summary)
-        self.assertEqual(summary.count("/one` | 🟢 Solved |"), 5)
+        self.assertEqual(summary.count("/one</code></td><td>🟢 Solved</td>"), 5)
 
     def test_one_module_can_use_multiple_images(self):
         self.public_test("module-1/two")
@@ -164,11 +173,11 @@ class MatrixTests(unittest.TestCase):
         summary = self.publish()
 
         self.assertIn("Tested **1/5**", summary)
-        self.assertIn("🟢 Solved (attempt 2)", summary)
+        self.assertIn("`private/solve` (attempt 2)", summary)
         self.assertNotIn("module-2", summary)
 
     def test_failed_and_missing_jobs_preserve_other_results(self):
-        self.plan(5, untested=(5,))
+        self.plan(5, untested=(5,), checks=(2,))
         self.record(1)
         self.record(2, "checked")
         self.record(3, "failed")
@@ -183,7 +192,7 @@ class MatrixTests(unittest.TestCase):
             "🟠 No result",
         ):
             self.assertIn(f"{label} **1**", summary)
-            self.assertIn(f"| {label} |", summary)
+            self.assertGreaterEqual(summary.count(label), 2)
 
         self.assertIn("Tested **3/5**", summary)
         self.assertIn("Passed **2**", summary)
@@ -214,7 +223,7 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("Result keys differ from plan", summary)
         self.assertIn("| `module-1/one` | 🟠 No result", summary)
 
-    def test_job_failure_after_upload_fails_the_check(self):
+    def test_job_failure_after_checkpoint_fails_the_check(self):
         self.plan()
         self.record(1)
 
@@ -229,12 +238,12 @@ class MatrixTests(unittest.TestCase):
 
         summary = self.publish(expected=1)
 
-        self.assertIn("| `module-1/one` | 🟢 Solved", summary)
+        self.assertIn("<code>module-1/one</code></td><td>🟢 Solved", summary)
         self.assertIn("| `module-2/one` | 🟠 No result", summary)
         self.assertIn("Invalid verdict for module-2/one", summary)
 
     def test_disk_failure_preserves_test_details_from_other_jobs(self):
-        self.plan(2)
+        self.plan(2, checks=(2,))
         self.record(1, "missing", seconds=-1, attempts=0)
         path = self.artifacts / "results-1.json"
         data = json.loads(path.read_text())
@@ -243,6 +252,7 @@ class MatrixTests(unittest.TestCase):
 
         test = {
             "name": "test_ready",
+            "scope": "public",
             "verdict": "checked",
             "attempts": 2,
             "seconds": 1.25,
@@ -254,11 +264,14 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("🟠 No result **1**", summary)
         self.assertIn("🟡 Checked **1**", summary)
         self.assertIn("Flaky tests **1**", summary)
-        self.assertIn("| `test_ready` | 🟡 Checked (flaky) | 2 | 1.25s |", summary)
+        self.assertIn(
+            "<code>test_ready</code></td><td>🟡 Checked (flaky)</td><td>2</td>", summary
+        )
+        self.assertIn("<td>1.250s</td>", summary)
 
     def test_failed_test_cannot_be_reported_as_a_pass(self):
         self.plan(2)
-        test = {"name": "test_ready", "verdict": "failed", "attempts": 5, "seconds": 9}
+        test = {"name": "solve", "verdict": "failed", "attempts": 5, "seconds": 9}
         self.record(1, "solved", tests=[test])
         self.record(2)
 
@@ -285,7 +298,7 @@ class MatrixTests(unittest.TestCase):
 
         summary = self.publish("skipped", expected=1)
 
-        self.assertIn("Missing private tests", summary)
+        self.assertIn("Missing private solves", summary)
         self.assertIn("⚪ No test **1**", summary)
 
     def test_missing_unlock_key_fails_without_jobs(self):
@@ -303,18 +316,18 @@ class MatrixTests(unittest.TestCase):
         jobs = self.plan(1, "--expect-unlock", "--require-solve", untested=(1,))
         self.assertEqual(len(jobs), 1)
         self.assertEqual(
-            self.data["details"]["1"]["tests"], {"module-1/one": ["solve"]}
+            self.data["details"]["1"]["tests"], {"module-1/one": ["private/solve"]}
         )
         self.assertFalse(self.data["issues"])
 
     def test_locked_public_test_is_a_planning_issue(self):
         self.public_test("module-1/one").write_bytes(b"\x00GITCRYPT\x00test")
 
-        self.assertEqual(self.plan(1, "--expect-unlock"), [])
+        self.assertEqual(self.plan(1, "--expect-unlock", checks=(1,)), [])
         self.assertIn("Locked public tests", self.publish("skipped", expected=1))
 
     def test_interrupted_job_keeps_completed_challenges(self):
-        self.plan(3, shared=True)
+        self.plan(3, shared=True, checks=(1,))
         self.record(1, "checked")
         self.rewrite(1, complete=False)
 
@@ -351,7 +364,7 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("🟠 No result **1**", summary)
 
     def test_failed_job_rerun_replaces_only_its_report(self):
-        self.plan(2)
+        self.plan(2, checks=(1,))
         self.record(1, "checked")
         self.record(2, "failed")
         self.record(2, "solved")
@@ -419,27 +432,24 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(len(data["warnings"]), 1)
         self.assertEqual(data["totals"]["images"], 1)
 
-    def test_parallelism_does_not_change_membership(self):
-        previous = None
-
+    def test_parallelism_preserves_selection(self):
         for concurrency in (1, 4, 8, 12, 16):
             jobs = self.plan(20, "--max-parallel", str(concurrency), shared=True)
-            self.assertEqual(len(jobs), 1)
-
-            if previous is not None:
-                self.assertEqual(previous, self.data["batches"])
-
-            previous = self.data["batches"]
+            self.assertTrue(jobs)
+            assigned = [key for batch in self.data["batches"].values() for key in batch]
+            self.assertCountEqual(assigned, self.data["selected"])
+            self.assertEqual(len(set(assigned)), 20)
 
     def test_timeout_override_and_hosted_limit(self):
-        jobs = self.plan(32, "--workers", "16", "--timeout-minutes", "0", shared=True)
+        jobs = self.plan(32, "--workers", "16", "--target-jobs", "1", shared=True)
         self.assertEqual(jobs[0]["timeout"], 115)
 
         jobs = self.plan(32, "--workers", "1", "--timeout-minutes", "0", shared=True)
-        self.assertEqual(jobs[0]["timeout"], 360)
+        self.assertTrue(all(job["timeout"] == 0 for job in jobs))
+        self.assertGreater(len(jobs), 1)
 
         jobs = self.plan(32, "--workers", "1", "--timeout-minutes", "25", shared=True)
-        self.assertEqual(jobs[0]["timeout"], 25)
+        self.assertTrue(all(job["timeout"] == 25 for job in jobs))
 
     def test_invalid_report_metrics(self):
         self.plan(3)

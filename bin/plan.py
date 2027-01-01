@@ -12,6 +12,32 @@ from pathlib import Path
 class Test:
     path: Path
     private: bool
+    attempts: int | None = None
+    timeout: int | None = None
+    init_timeout: int | None = None
+
+    @property
+    def scope(self):
+        return "private" if self.private else "public"
+
+    @property
+    def identifier(self):
+        return f"{self.scope}/{self.path.name}"
+
+    @property
+    def is_solve(self):
+        name = self.path.name
+        return self.private and (name == "solve" or name.startswith("solve_"))
+
+    def with_policy(self, config, key):
+        policy = config.for_script(key, self.path.name)
+
+        return replace(
+            self,
+            attempts=policy.attempts,
+            timeout=policy.timeout,
+            init_timeout=policy.init_timeout,
+        )
 
     @property
     def locked(self):
@@ -34,34 +60,62 @@ class Task:
             challenge,
             self.image,
             str(self.privileged).lower(),
-            str(test.path) if test.private else "-",
-            "-" if test.private else str(test.path),
+            str(test.path) if test.is_solve else "-",
+            "-" if test.is_solve else str(test.path),
         )
 
 
+def test_roots(roots):
+    if isinstance(roots, (str, Path)):
+        return (Path(roots),)
+
+    return tuple(map(Path, roots))
+
+
 def discover_tests(root, key):
-    for kind, name in (("public", "test"), ("private", "solve")):
-        directory = root / kind / key
-        paths = [directory / name, *sorted(directory.glob(f"{name}_*"))]
+    roots = test_roots(root)
 
-        for path in paths:
-            if path.is_file() or path.is_symlink():
-                yield Test(path, private=kind == "private")
+    for scope in ("public", "private"):
+        scripts = {}
+
+        for directory in roots:
+            folder = directory / scope / key
+
+            for path in folder.glob("*"):
+                kind = path.name.partition("_")[0]
+                if kind != "test" and not (scope == "private" and kind == "solve"):
+                    continue
+
+                if not (path.is_file() or path.is_symlink()):
+                    continue
+
+                if path.name in scripts:
+                    raise ValueError(
+                        f"Duplicate script {key}/{scope}/{path.name}: "
+                        f"{scripts[path.name].path} and {path}"
+                    )
+
+                scripts[path.name] = Test(path, private=scope == "private")
+
+        yield from sorted(
+            scripts.values(), key=lambda script: (script.is_solve, script.path.name)
+        )
 
 
-def selected_tasks(specs, selected, tests):
+def selected_tasks(specs, selected, tests, config=None):
+    roots = test_roots(tests)
+
     for key in selected:
         if key not in specs:
             sys.exit(f"Unknown challenge: {key}")
 
         spec = specs[key]
+        scripts = discover_tests(roots, key)
 
-        yield Task(
-            key,
-            spec["image"],
-            spec["privileged"],
-            tuple(discover_tests(tests, key)),
-        )
+        if config is not None:
+            scripts = (test.with_policy(config, key) for test in scripts)
+
+        yield Task(key, spec["image"], spec["privileged"], tuple(scripts))
 
 
 def write_lines(path, lines):
@@ -90,11 +144,11 @@ class Plan:
         for test in task.tests:
             if test.locked and not (test.private and expect_unlock):
                 target = self.locked if test.private else self.bad_public
-                target.append(f"{task.key}/{test.path.name}")
+                target.append(f"{task.key}/{test.identifier}")
             else:
                 ready.append(test)
 
-        if not any(test.private for test in ready):
+        if not any(test.is_solve for test in ready):
             self.missing.append(task.key)
 
         if ready:
@@ -117,7 +171,7 @@ class Plan:
 
         if require_solve and self.missing:
             issues.append(
-                f"Missing private tests: {len(self.missing)}\n  "
+                f"Missing private solves: {len(self.missing)}\n  "
                 + "\n  ".join(self.missing)
             )
 
