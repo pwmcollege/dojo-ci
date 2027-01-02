@@ -1,26 +1,25 @@
 # dojo-ci
 
-Run [pwn.college](https://pwn.college) dojo tests on GitHub Actions.
-The workflow selects affected challenges, distributes them across runners
-by image and estimated runtime, and publishes one summary.
+Test [pwn.college](https://pwn.college) dojos with a reusable GitHub Actions
+workflow. dojo-ci selects the challenges affected by each change, runs
+their tests in parallel, and reports the results in one check.
 
 [Setup guide](docs/consumer-setup.md) |
+[Configuration](#configuration) |
 [Local use](#local-use) |
 [Upgrading](docs/consumer-setup.md#upgrading)
 
 ## Usage
 
-Create `.github/workflows/solve.yml` in the dojo repository.
+Add `.github/workflows/solve.yml` to your dojo repository.
 
 ```yaml
 name: solve
 
 on:
   pull_request:
-
   push:
     branches-ignore: [main]
-
   workflow_dispatch:
 
 permissions:
@@ -36,42 +35,71 @@ jobs:
     uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
 ```
 
-For encrypted files, [set up git-crypt](docs/consumer-setup.md#private-tests)
-and pass `secrets.GIT_CRYPT_KEY` as `jobs.solve.secrets.git-crypt-key`.
-Only jobs that need encrypted files run the unlock step.
+For branch protection, require **solve / challenges**. The individual
+job names change with the images and tests selected for each run.
 
-Use **solve / challenges** as the required status check. Matrix job names
-vary with the selected images and workload.
+| Event | Selection |
+| --- | --- |
+| Pull request | Changes since the pull request's base commit |
+| Push | Changes since this workflow's last successful push on the branch |
+| Manual run | All challenges unless you specify a selection |
 
-Pull requests compare against the PR base. Pushes compare against the last
-successful push of the same workflow on the same branch. Changes from failed
-or canceled runs stay in scope. A manual run with no comparison ref runs
-the full suite.
+The example skips pushes to `main`. On other branches, changes from failed
+or canceled runs carry over to the next push. If there's no previous
+successful push, the workflow runs the full suite.
 
 ## Test discovery
 
-The workflow searches both `tests/` and `.github/tests/`. Under either root,
-use the module and challenge IDs from the dojo manifests.
+The workflow searches both `tests/` and `.github/tests/`. Use the module
+and challenge IDs from your dojo as directory names.
 
-| Directory | Scripts | Pass condition |
+```text
+tests/public/basics/plain-server/test
+tests/private/basics/plain-server/test
+tests/private/basics/plain-server/solve
+tests/private/basics/plain-server/solve_slow
+```
+
+| Script | Location | Pass condition |
 | --- | --- | --- |
-| `public/<module>/<challenge>/` | `test`, `test_*` | Exit 0, no flag |
-| `private/<module>/<challenge>/` | `test`, `test_*` | Exit 0, no flag |
-| `private/<module>/<challenge>/` | `solve`, `solve_*` | Print the flag |
+| `test`, `test_*` | Public or private | Exit 0 without printing the flag |
+| `solve`, `solve_*` | Private | Print the flag |
 
-Scripts for the same challenge can run concurrently. Each attempt uses a
-fresh container. Only failed scripts retry. Public and private tests may
-share a filename.
-Planning fails if both roots define the same script for the same challenge
-and scope.
+Start each script with a shebang. Every attempt runs in a fresh container,
+so scripts for the same challenge can run concurrently. Only failed
+scripts retry.
+
+Public and private tests can share a filename. A duplicate path across
+`tests/` and `.github/tests/` fails planning.
+
+### Encrypted tests
+
+If you use [git-crypt](docs/consumer-setup.md#private-tests), pass the
+repository key to the workflow.
+
+```yaml
+jobs:
+  solve:
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
+    secrets:
+      git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+```
+
+Only jobs that need encrypted files install and run git-crypt. Plaintext
+private scripts run without a key. If the key is missing, pushes that
+require it fail and pull requests from forks skip encrypted private scripts.
 
 ## Configuration
 
-All settings are optional. The workflow and local CLI read
-`.github/dojo-ci/config.yml`. An absent or empty file uses the defaults.
+The workflow and local CLI read `.github/dojo-ci/config.yml`. You can
+omit this file to use the defaults.
 
-For example, give solves 30 minutes per attempt and allow one specific
-solution an hour.
+By default, each script gets up to five attempts. Each attempt allows
+30 seconds for initialization and 10 minutes for the script. Set a
+timeout to `0` to disable that timer. GitHub's job limit still applies.
+
+This configuration gives each solve 30 minutes, except `solve_slow` in
+`basics/plain-server`, which gets an hour. Specify timeouts in seconds.
 
 ```yaml
 runtime:
@@ -86,76 +114,84 @@ modules:
             timeout: 3600
 ```
 
-The defaults are five attempts per script, 30 seconds for initialization
-and 600 seconds for execution. A zero timeout disables the corresponding
-timer. GitHub's job limit still applies.
+The planner groups tests by image and estimated runtime. A single image
+can span multiple runners, and modules that share an image can run on
+the same runner. Up to eight jobs run at once by default. Additional
+jobs wait for a slot.
 
-The planner allows eight concurrent jobs by default. Additional jobs
-queue. One image can use multiple runners, and modules that use the same
-image can share a runner. Each runner adjusts the number of concurrent
-scripts to its workload.
+`scheduler.objective` defaults to `balanced`. It picks the schedule with
+the fewest runner minutes among those within 3% of the fastest estimate.
+Use `speed` for the shortest run or `economy` to allow more time in
+exchange for fewer runner minutes.
 
-The default `balanced` objective favors fewer runner minutes within 3%
-of the fastest estimated schedule. Set `scheduler.objective` to `speed`
-for the shortest estimate or `economy` for a wider time allowance.
-
-See [configuration](docs/consumer-setup.md#configuration),
-[runner allocation](docs/consumer-setup.md#runner-allocation) and
-[timeouts](docs/consumer-setup.md#timeouts).
+See the [configuration reference](docs/consumer-setup.md#configuration),
+[timeouts](docs/consumer-setup.md#timeouts) and
+[runner allocation](docs/consumer-setup.md#runner-allocation).
 
 ## Inputs
 
-Use `jobs.solve.with` to select challenges for a run. Persistent settings
-belong in `config.yml`.
+Set these under `jobs.solve.with` to override selection for a single run.
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `mode` | `auto` | Select affected challenges or use `all` for the full suite |
-| `base-ref` | Automatic | Compare against a specific Git ref in `auto` mode |
-| `only` | Empty | List of `module/challenge` IDs |
+| `mode` | `auto` | Run affected challenges (`auto`) or the full suite (`all`) |
+| `base-ref` | Event default | Git ref to compare against in `auto` mode |
+| `only` | Empty | Whitespace-separated list of `module/challenge` IDs |
 
-Separate IDs in `only` with whitespace. A nonempty `only` overrides `mode`
-and `base-ref`. See [manual and scheduled runs](docs/consumer-setup.md#manual-and-scheduled-runs).
+`only` takes precedence over `mode` and `base-ref`.
+
+```yaml
+jobs:
+  solve:
+    uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
+    with:
+      only: basics/plain-server basics/shared-server
+```
+
+See [manual and scheduled runs](docs/consumer-setup.md#manual-and-scheduled-runs).
 
 ## Secrets
 
 | Secret | Description |
 | --- | --- |
-| `git-crypt-key` | Base64-encoded repository key |
+| `git-crypt-key` | Base64-encoded git-crypt key for the dojo repository |
 | `dockerhub-username` | Docker Hub username |
 | `dockerhub-token` | Docker Hub access token |
 | `ghcr-username` | GHCR username. Defaults to `github.actor` |
 | `ghcr-token` | Token with read access to the package |
 
-The key is optional for plaintext tests, including private scripts.
-Fork pull requests without a key skip encrypted private tests. See
-[private tests](docs/consumer-setup.md#private-tests) and
+See [private tests](docs/consumer-setup.md#private-tests) and
 [registry access](docs/consumer-setup.md#storage-and-registries).
 
 ## Job summary
+
+The **challenges** job combines the results from all runners. Failed
+scripts and missing results fail the check.
 
 | Result | Meaning |
 | --- | --- |
 | 🟢 Solved | All scripts passed, including at least one solve |
 | 🟡 Checked | All tests passed and no solve ran |
 | 🔴 Failed | At least one script failed |
-| ⚪ No test | No runnable scripts |
+| ⚪ No test | The challenge had no runnable scripts |
 | 🟠 No result | A required result is missing or invalid |
 
-**Solve time** measures each successful solve script from start to finish.
-It excludes setup, initialization, failed attempts, cleanup and all
-`test` and `test_*` scripts. Expand **Tests** for per-script timings
-and **Attempt details** for retries and failure causes. Expand
-**Runner statistics** for startup, pull times and disk usage.
+**Solve time** counts only the successful attempt of each solve, from
+script start to exit. Setup, initialization, cleanup, failed attempts
+and public or private tests are excluded.
 
-The final job reads batch results from the run's job logs. The workflow
-uploads no artifacts and creates no repository caches. See
-[results and reruns](docs/consumer-setup.md#results-and-reruns).
+Expand **Tests** for individual timings, **Attempt details** for retries
+and failures, or **Runner statistics** for image pulls and disk usage.
+Rerunning failed jobs reuses successful results from the same plan.
+
+Results stay in the job logs. The workflow uploads no artifacts and creates
+no repository caches.
+See [results and reruns](docs/consumer-setup.md#results-and-reruns).
 
 ## Outputs
 
-`totals` is a JSON string. A downstream job with `needs: solve` can read
-the pass count with `${{ fromJSON(needs.solve.outputs.totals).passed }}`.
+The workflow returns `totals` as a JSON string. A job with `needs: solve`
+can read the pass count with `${{ fromJSON(needs.solve.outputs.totals).passed }}`.
 
 | Fields | Count |
 | --- | --- |
@@ -166,7 +202,7 @@ the pass count with `${{ fromJSON(needs.solve.outputs.totals).passed }}`.
 
 ## Local use
 
-From a checkout of dojo-ci, install the dependencies and inspect the plan.
+From a dojo-ci checkout, install the dependencies and preview the test plan.
 
 ```bash
 python3 -m pip install --upgrade -r requirements.txt
@@ -175,23 +211,23 @@ python3 -m pip install --upgrade -r requirements.txt
 ./bin/solve.sh /path/to/dojo --plan-only --explain
 ```
 
-For validation and planning alone, use `requirements-plan.txt`.
-Running scripts requires Docker with `linux/amd64` support. The default
-engine uses the Docker SDK for Python when available and falls back to
-the Docker CLI. Use `--engine cli` to select the CLI explicitly.
+For validation and planning only, install `requirements-plan.txt`.
+Running tests requires Docker with `linux/amd64` support. The runner uses
+the Docker SDK for Python when available and falls back to the Docker CLI.
+Use `--engine cli` to select the CLI explicitly.
 
 ```bash
 ./bin/solve.sh /path/to/dojo --since origin/main
 ./bin/solve.sh /path/to/dojo --only basics/plain-server
 ```
 
-Local results default to `<dojo>/../dojo-ci-results`. Use `--results` to
-choose a directory or `./bin/solve.sh --help` to list the available options.
+Results go to `<dojo>/../dojo-ci-results` by default. Use `--results` to
+choose a directory or `./bin/solve.sh --help` to list all options.
 
 ### Local checks
 
-The test suite runs the installed GitHub CLI against a local HTTP
-server. It needs no GitHub account or network access.
+The test suite uses the installed GitHub CLI with a local HTTP server.
+It runs without a GitHub account or network access.
 
 ```bash
 python3 -m unittest discover -s test -v
@@ -199,8 +235,8 @@ python3 -m unittest discover -s test -v
 ```
 
 To verify a completed run, authenticate `gh` with read access to its
-Actions logs. Replay checks every recorded script against the original
-plan, including failed tests. It leaves the GitHub run unchanged.
+Actions logs. Replay checks each recorded script against the original
+plan, including failures. It leaves the run unchanged.
 
 ```bash
 ./test/replay.py OWNER/REPO RUN_ID
