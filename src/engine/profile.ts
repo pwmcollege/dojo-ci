@@ -24,17 +24,11 @@ export function processProfile(phase: Phase) {
   };
 }
 
-export function dockerProfile(privileged: boolean) {
-  const security = ["seccomp=unconfined"];
-
-  if (privileged) security.push("apparmor=unconfined");
-
-  return {
-    capabilities: ["ALL"],
-    security,
-    sysctls: { "net.ipv4.ip_unprivileged_port_start": "1024" },
-  };
-}
+export const dockerProfile = {
+  capabilities: ["ALL"],
+  security: ["seccomp=unconfined", "apparmor=unconfined"],
+  sysctls: { "net.ipv4.ip_unprivileged_port_start": "1024" },
+};
 
 export function profileCheck(phase: Phase) {
   const checks = Object.entries(processProfile(phase))

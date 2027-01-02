@@ -110,12 +110,17 @@ before running the learner script. Both Docker transports use the same
 | Bounding set | All 41 | All 41 |
 | Inheritable and ambient capabilities | None | None |
 | Seccomp | Unconfined | Unconfined |
+| AppArmor | Unconfined | Unconfined |
 
-Both profiles use `net.ipv4.ip_unprivileged_port_start=1024`. The legacy
-`privileged: true` setting keeps the same capability masks and additionally
-requests an unconfined AppArmor profile. Its preflight checks `pivot_root`
-in a private mount namespace, using the image's `pivot_root` command or
-Python 3 when the command is absent.
+Preflight and challenge containers use the same Docker settings. The
+runner sets `apparmor=unconfined` on each container so `ip netns add` can
+mount named network namespaces under `/run/netns`. The host's AppArmor
+configuration stays unchanged.
+
+Both profiles use `net.ipv4.ip_unprivileged_port_start=1024`. With legacy
+`privileged: true` metadata, preflight also checks `pivot_root` in a private
+mount namespace, using the image's `pivot_root` command or Python 3 when
+the command is absent.
 
 A profile mismatch during [preflight](configuration.md#runtime-preflight)
 can trigger a VM in `auto` mode. If the mismatch first appears during an

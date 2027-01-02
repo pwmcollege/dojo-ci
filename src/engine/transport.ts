@@ -31,14 +31,14 @@ export function containerOptions(task: Task, script: Script) {
     args: ["-c", 'exec sleep "$1"', "sh", lifetime],
     hosts: ["workspace:127.0.0.1", "challenge.localhost:127.0.0.1", "hacker.localhost:127.0.0.1"],
 
-    ...dockerProfile(task.privileged),
+    ...dockerProfile,
     ...containerResources,
   };
 }
 
 export type Options = ReturnType<typeof containerOptions>;
 
-export function profileArgs(profile: ReturnType<typeof dockerProfile>) {
+export function profileArgs(profile: typeof dockerProfile) {
   return [
     "--pull",
     "never",

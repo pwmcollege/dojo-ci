@@ -2,12 +2,23 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
 import { checkRuntime, RuntimeMismatch } from "../src/engine/preflight.ts";
-import { dockerProfile } from "../src/engine/profile.ts";
-import { DockerCommandError, profileArgs } from "../src/engine/transport.ts";
+import { docker, DockerCommandError } from "../src/engine/transport.ts";
 import type { Task } from "../src/types.ts";
 
 function task(image = "fixture", privileged = false): Task {
   return { key: "example/basic", image, privileged, tests: [] };
+}
+
+function assertNetworkChecks(commands: string[]) {
+  const required = [
+    "sh -c ip netns add probe && ip netns del probe",
+    "unshare --net iptables-legacy -t filter -S",
+    "unshare --net ip6tables-legacy -t filter -S",
+  ];
+
+  for (const command of required) {
+    assert.ok(commands.includes(command), "Missing network check: " + command);
+  }
 }
 
 function runtime(t: TestContext) {
@@ -15,6 +26,7 @@ function runtime(t: TestContext) {
 
   const starts: string[][] = [];
   const commands: string[] = [];
+  const pivots: string[] = [];
   const removed: string[] = [];
   const host: string[] = [];
 
@@ -52,6 +64,7 @@ function runtime(t: TestContext) {
       assert.equal(args[0], "exec");
       const command = args.slice(2).join(" ");
       commands.push(command);
+      if (command.startsWith("unshare -m")) pivots.push(args[1]);
 
       if (state.failure && command.startsWith(state.failure)) throw state.error;
       return args[2] === "bash" ? state.installed.join("\n") : "";
@@ -62,11 +75,14 @@ function runtime(t: TestContext) {
     state,
     starts,
     commands,
+    pivots,
     removed,
     host,
     run: (tasks: Task[]) => checkRuntime(tasks, tools),
   };
 }
+
+const image = process.env.DOJO_CI_TEST_IMAGE;
 
 for (const privileged of [false, true]) {
   const profile = privileged ? "legacy" : "standard";
@@ -79,9 +95,11 @@ for (const privileged of [false, true]) {
 
     assert.equal(probe.starts.length, 1);
     const [start] = probe.starts;
-    const expected = profileArgs(dockerProfile(privileged));
+    const security = start.filter((_, index) => start[index - 1] === "--security-opt");
+
     assert.equal(start[start.indexOf("--cpus") + 1], "4");
-    assert.deepEqual(start.slice(start.indexOf("--pull"), start.indexOf("--entrypoint")), expected);
+    assert.equal(start[start.indexOf("--cap-add") + 1], "ALL");
+    assert.deepEqual(security, ["seccomp=unconfined", "apparmor=unconfined"]);
     assert.ok(!start.includes("--privileged"));
     assert.ok(
       probe.commands.some(
@@ -89,9 +107,7 @@ for (const privileged of [false, true]) {
       ),
     );
 
-    assert.ok(probe.commands.some((cmd) => cmd.includes("ip netns add")));
-    assert.ok(probe.commands.includes("unshare --net iptables-legacy -t filter -S"));
-    assert.ok(probe.commands.includes("unshare --net ip6tables-legacy -t filter -S"));
+    assertNetworkChecks(probe.commands);
     assert.equal(
       probe.commands.some((cmd) => cmd.includes("pivot_root")),
       privileged,
@@ -110,6 +126,20 @@ for (const privileged of [false, true]) {
     assert.ok(!probe.commands.some((cmd) => cmd.includes("ip netns add")));
     assert.deepEqual(probe.host, []);
   });
+
+  test(`${profile} Docker preflight runs every network check`, { skip: !image }, async () => {
+    const commands: string[] = [];
+
+    await checkRuntime([task(image, privileged)], {
+      async docker(args) {
+        const output = await docker(args);
+        if (args[0] === "exec") commands.push(args.slice(2).join(" "));
+        return output;
+      },
+    });
+
+    assertNetworkChecks(commands);
+  });
 }
 
 test("a shared image is checked once for each active profile, in either order", async (t) => {
@@ -120,10 +150,8 @@ test("a shared image is checked once for each active profile, in either order", 
   await probe.run([standard, legacy, task("other"), standard, legacy]);
   await probe.run([legacy, standard, legacy]);
 
-  assert.deepEqual(
-    probe.starts.map((args) => args.includes("apparmor=unconfined")),
-    [false, true, false, true, false],
-  );
+  assert.equal(probe.starts.length, 5);
+  assert.deepEqual(probe.pivots, ["probe-2", "probe-4"]);
   assert.equal(probe.removed.length, 5);
 });
 
@@ -249,6 +277,21 @@ for (const [command, code] of [
   });
 }
 
+test("a denied namespace mount triggers fallback on a standard image", async (t) => {
+  const probe = runtime(t);
+  probe.state.failure = "sh -c ip netns add";
+  probe.state.error = new DockerCommandError(
+    1,
+    "Error: mount --make-shared /run/netns failed: Permission denied",
+  );
+
+  await assert.rejects(
+    probe.run([task()]),
+    (error) => error instanceof RuntimeMismatch && error.profile === "standard",
+  );
+  assert.deepEqual(probe.removed, ["probe-1"]);
+});
+
 test("a Docker CPU quota rejection qualifies for fallback before any attempt", async (t) => {
   const probe = runtime(t);
   probe.state.failure = "run";
@@ -292,10 +335,4 @@ test("missing image tools and Docker failures do not qualify for fallback", asyn
   probe.state.failure = "sh -c ip netns add";
   probe.state.error = new DockerCommandError(1, "Operation not permitted");
   await assert.rejects(probe.run([task()]), (e) => !(e instanceof RuntimeMismatch));
-});
-
-const image = process.env.DOJO_CI_TEST_IMAGE;
-
-test("Docker accepts both preflight profiles for the fixture image", { skip: !image }, async () => {
-  await checkRuntime([task(image), task(image, true)]);
 });

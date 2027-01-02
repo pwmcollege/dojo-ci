@@ -164,19 +164,24 @@ npm run typecheck
 npm test
 ```
 
-Integration tests use Git, git-crypt, the GitHub CLI and XZ. To include
-the optional runtime and publisher cases, prepare the corresponding
-dependencies and set the environment variables for those tests.
+Integration tests use Git, git-crypt, the GitHub CLI and XZ. Build the
+[fixture image](../test/fixture-image/Dockerfile) for the Docker and
+Firecracker tests. It includes Node.js, `ip` and both legacy firewall
+tools. The Docker suite fails if preflight skips a network check.
 
 ```bash
-docker pull --platform linux/amd64 node:26-trixie-slim
+docker build --platform linux/amd64 -t dojo-ci/fixture:latest test/fixture-image
 
-DOJO_CI_TEST_IMAGE=node:26-trixie-slim \
+DOJO_CI_TEST_IMAGE=dojo-ci/fixture:latest \
   node --test test/engine-docker.test.ts test/engine-preflight.test.ts
 
-DOJO_CI_FIRECRACKER_TEST_IMAGE=node:26-trixie-slim \
+DOJO_CI_FIRECRACKER_TEST_IMAGE=dojo-ci/fixture:latest \
   node --test test/engine-firecracker.test.ts
+```
 
+To include the publisher tests, prepare the [upstream checkout](platform.md#local-package-check).
+
+```bash
 DOJO_CI_PLATFORM=../pwncollege \
   node --test test/platform.test.ts test/generated.test.ts
 ```

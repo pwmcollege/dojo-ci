@@ -76,7 +76,7 @@ ${firstConnection}
 `;
 
 for (const mode of ["docker", "cli"]) {
-  test(`${mode} engine in a disposable Node image`, { skip: !image }, async (t) => {
+  test(`${mode} engine in the fixture image`, { skip: !image }, async (t) => {
     const transport = mode === "docker" ? await connectDocker() : cli;
     let imageInit = "";
     const engine = createEngine(
@@ -205,6 +205,19 @@ ${checkStatus}
       const result = await engine.run(dojo, task, { ...script, variant: "_summer" }, log);
       assert.equal(result.verdict, "checked", readFileSync(log, "utf8"));
     });
+
+    for (const privileged of [false, true]) {
+      const profile = privileged ? "legacy" : "standard";
+
+      await t.test(`${profile} init creates a named network namespace for the test`, async () => {
+        init("ip netns add probe");
+        writeFileSync(script.path, "#!/bin/sh\nmountpoint -q /run/netns/probe\n");
+
+        const probe = { ...script, variant: "_summer" };
+        const result = await engine.run(dojo, { ...task, privileged }, probe, log);
+        assert.equal(result.verdict, "checked", readFileSync(log, "utf8"));
+      });
+    }
 
     await t.test("a passive startup check keeps the first connection for the test", async () => {
       init("node /challenge/server.mts &");

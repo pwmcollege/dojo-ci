@@ -122,7 +122,7 @@ async function probe(image: string, privileged: boolean, tools: typeof system) {
     "linux/amd64",
     "--cpus",
     String(containerResources.cpus),
-    ...profileArgs(dockerProfile(privileged)),
+    ...profileArgs(dockerProfile),
     "--entrypoint",
     "sh",
     image,

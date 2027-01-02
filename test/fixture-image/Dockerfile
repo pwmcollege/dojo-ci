@@ -30,9 +30,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get install --no-install-recommends -y \
     iproute2 \
     iptables \
+    libatomic1 \
     python3 \
     util-linux
 
+COPY --from=node:26-trixie-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=builder /build/exec-suid /usr/bin/exec-suid
 
 RUN chmod 4755 /usr/bin/exec-suid

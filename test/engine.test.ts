@@ -188,12 +188,14 @@ fi
   assert.ok(!ready(anyIPv6));
 });
 
-test("legacy privileged metadata never changes workspace capability masks", (t) => {
+test("standard and legacy workspaces use the same Docker profile", (t) => {
   const { task, script } = fixture(t);
+
   for (const privileged of [false, true]) {
     const options = containerOptions({ ...task, privileged }, script);
+
     assert.deepEqual(options.capabilities, ["ALL"]);
-    assert.ok(options.security.includes("seccomp=unconfined"));
+    assert.deepEqual(options.security, ["seccomp=unconfined", "apparmor=unconfined"]);
     assert.equal(options.sysctls["net.ipv4.ip_unprivileged_port_start"], "1024");
   }
 });
