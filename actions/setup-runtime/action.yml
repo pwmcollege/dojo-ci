@@ -1,0 +1,92 @@
+name: Set up runtime
+description: Prepare Node dependencies, the publisher and container images
+
+inputs:
+  dojo-ci-path:
+    description: dojo-ci path
+    required: false
+    default: .dojo-ci
+
+  planning:
+    description: Planning job
+    default: "false"
+
+  batch:
+    description: Matrix job ID
+    default: ""
+
+  dependencies:
+    description: Runner-local dependency cache
+    default: auto
+
+  dockerhub-username:
+    description: Docker Hub username
+    required: false
+    default: ""
+
+  dockerhub-token:
+    description: Docker Hub token
+    required: false
+    default: ""
+
+  ghcr-username:
+    description: GHCR username
+    required: false
+    default: ""
+
+  ghcr-token:
+    description: GHCR token
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Sign in to Docker Hub
+      if: inputs.dockerhub-username != ''
+      shell: bash
+      env:
+        DOCKERHUB_USERNAME: ${{ inputs.dockerhub-username }}
+        DOCKERHUB_TOKEN: ${{ inputs.dockerhub-token }}
+      run: |
+        printf '%s' "$DOCKERHUB_TOKEN" |
+          docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+    - name: Sign in to GHCR
+      if: inputs.ghcr-token != ''
+      shell: bash
+      env:
+        GHCR_USERNAME: ${{ inputs.ghcr-username || github.actor }}
+        GHCR_TOKEN: ${{ inputs.ghcr-token }}
+      run: |
+        printf '%s' "$GHCR_TOKEN" |
+          docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+
+    - name: Prepare image
+      if: inputs.planning != 'true' && inputs.batch != ''
+      shell: bash
+      env:
+        BATCH: ${{ inputs.batch }}
+        DOJO_CI: ${{ inputs.dojo-ci-path }}
+      run: node "$DOJO_CI/src/images/warm.ts" "$RUNNER_TEMP/dojo-ci-plan/plan.json" "$BATCH"
+
+    - name: Install dependencies
+      shell: bash
+      env:
+        DEPENDENCIES: ${{ inputs.dependencies }}
+        DOJO_CI: ${{ inputs.dojo-ci-path }}
+      run: |
+        if [ "$DEPENDENCIES" = off ]; then
+          export npm_config_cache="$RUNNER_TEMP/dojo-ci-npm"
+        fi
+
+        npm ci --prefix "$DOJO_CI" --omit=dev --ignore-scripts --no-audit --no-fund
+
+    - name: Prepare publisher
+      if: inputs.planning == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends erofs-utils skopeo xz-utils zstd
+        npm ci --prefix platform/site --ignore-scripts --no-audit --no-fund
+        npm --prefix platform/site run prepare:theme

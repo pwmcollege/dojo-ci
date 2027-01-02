@@ -1,0 +1,19 @@
+name: Run tests
+description: Execute a planned dojo batch
+
+inputs:
+  batch:
+    description: Matrix job ID
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Run tests
+      shell: bash
+      env:
+        BATCH: ${{ inputs.batch }}
+      run: |
+        node "$GITHUB_ACTION_PATH/../../src/cli.ts" dojo --workflow \
+          --batch "$RUNNER_TEMP/dojo-ci-plan/plan.json" "$BATCH" \
+          --results "$RUNNER_TEMP/dojo-ci-results"

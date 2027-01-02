@@ -1,0 +1,289 @@
+name: Test challenges
+
+on:
+  workflow_call:
+    outputs:
+      totals:
+        description: Challenge and job counts in JSON
+        value: ${{ jobs.summary.outputs.totals }}
+
+    inputs:
+      mode:
+        description: Challenge selection mode
+        type: string
+        default: auto
+
+      base-ref:
+        description: Comparison ref
+        type: string
+
+      only:
+        description: Challenge IDs
+        type: string
+
+    secrets:
+      git-crypt-key:
+        description: Base64-encoded git-crypt key
+        required: false
+
+      dockerhub-username:
+        description: Docker Hub username
+        required: false
+
+      dockerhub-token:
+        description: Docker Hub access token
+        required: false
+
+      ghcr-username:
+        description: GHCR username
+        required: false
+
+      ghcr-token:
+        description: GHCR access token
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    name: Plan jobs
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.ci.outputs.commit }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      parallel: ${{ steps.plan.outputs.parallel }}
+      generation: ${{ steps.plan.outputs.generation }}
+      dependencies: ${{ steps.plan.outputs.dependencies }}
+      history: ${{ steps.plan.outputs.history }}
+      plan_0: ${{ steps.plan.outputs.plan_0 }}
+      plan_1: ${{ steps.plan.outputs.plan_1 }}
+      plan_2: ${{ steps.plan.outputs.plan_2 }}
+      plan_3: ${{ steps.plan.outputs.plan_3 }}
+      error: ${{ steps.plan.outputs.error }}
+
+    steps:
+      - name: Checkout dojo
+        uses: actions/checkout@v7
+        with:
+          path: dojo
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout dojo-ci
+        id: ci
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .dojo-ci
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.x"
+          check-latest: true
+          package-manager-cache: false
+
+      - name: Checkout publisher
+        uses: actions/checkout@v7
+        with:
+          repository: pwncollege/pwncollege
+          ref: 27b6c28ec226b7ddef9df02a70657144a469e8e8
+          path: platform
+          persist-credentials: false
+
+      - name: Set up planner
+        uses: ./.dojo-ci/actions/setup-runtime
+        with:
+          planning: "true"
+          dependencies: "off"
+          dockerhub-username: ${{ secrets.dockerhub-username }}
+          dockerhub-token: ${{ secrets.dockerhub-token }}
+          ghcr-username: ${{ secrets.ghcr-username }}
+          ghcr-token: ${{ secrets.ghcr-token }}
+
+      - name: Resolve base commit
+        id: scope
+        env:
+          MODE: ${{ inputs.mode }}
+          ONLY: ${{ inputs.only }}
+          BASE_REF: ${{ inputs.base-ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: node .dojo-ci/src/github/cli.ts base dojo
+
+      - name: Build dojo and generate matrix
+        id: plan
+        env:
+          DOJO_CI_REVISION: ${{ steps.ci.outputs.commit }}
+          BASE_REF: ${{ inputs.base-ref }}
+          SINCE: ${{ steps.scope.outputs.since }}
+          ONLY: ${{ inputs.only }}
+          PREVIOUS_RUN: ${{ steps.scope.outputs.previous }}
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.git-crypt-key != '' }}
+          ALLOW_LOCKED: ${{ github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          node .dojo-ci/src/cli.ts dojo --workflow --plan-only --explain \
+            --platform platform --results "$RUNNER_TEMP/dojo-ci-plan"
+
+  test:
+    name: ${{ matrix.batch.name }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.batch.timeout || 360 }}
+    env:
+      BATCH: ${{ matrix.batch.id }}
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      matrix:
+        batch: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Record job start
+        run: echo "DOJO_CI_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout dojo-ci
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.plan.outputs.revision }}
+          path: .dojo-ci
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.x"
+          check-latest: true
+          package-manager-cache: false
+
+      - name: Read assignment
+        id: assignment
+        env: &assignment
+          PLAN_0: ${{ needs.plan.outputs.plan_0 }}
+          PLAN_1: ${{ needs.plan.outputs.plan_1 }}
+          PLAN_2: ${{ needs.plan.outputs.plan_2 }}
+          PLAN_3: ${{ needs.plan.outputs.plan_3 }}
+        run: node .dojo-ci/src/github/cli.ts transfer "$RUNNER_TEMP/dojo-ci-plan" "$BATCH"
+
+      - name: Set up runtime
+        id: runtime
+        uses: ./.dojo-ci/actions/setup-runtime
+        with:
+          batch: ${{ matrix.batch.id }}
+          dependencies: ${{ needs.plan.outputs.dependencies }}
+          dockerhub-username: ${{ secrets.dockerhub-username }}
+          dockerhub-token: ${{ secrets.dockerhub-token }}
+          ghcr-username: ${{ secrets.ghcr-username }}
+          ghcr-token: ${{ secrets.ghcr-token }}
+
+      - name: Checkout dojo
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          path: dojo
+          submodules: true
+          sparse-checkout: ${{ steps.assignment.outputs.paths }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Unlock private tests
+        id: unlock
+        if: matrix.batch.needs_unlock
+        uses: ./.dojo-ci/actions/unlock-tests
+        with:
+          path: dojo
+          key: ${{ secrets.git-crypt-key }}
+
+      - name: Run tests
+        id: run
+        uses: ./.dojo-ci/actions/test
+        with:
+          batch: ${{ matrix.batch.id }}
+
+      - name: Record batch results
+        if: always()
+        env:
+          GENERATION: ${{ needs.plan.outputs.generation }}
+          STAGE: >-
+            ${{ steps.checkout.outcome == 'failure' && 'Checkout'
+                || steps.unlock.outcome == 'failure' && 'Unlock'
+                || steps.runtime.outcome == 'failure' && 'Runtime setup'
+                || steps.run.outcome == 'failure' && 'Execution'
+                || 'Job setup' }}
+        run: |
+          directory="$RUNNER_TEMP/dojo-ci-results"
+          report="$directory/results-$BATCH.json"
+
+          if [ ! -f "$report" ]; then
+            if [ -n "${DOJO_CI_IMAGE:-}" ] && [ -f "${DOJO_CI_IMAGE%.json}.log" ]; then
+              cat "${DOJO_CI_IMAGE%.json}.log"
+            fi
+
+            mkdir -p "$directory"
+            printf '{"generation":"%s","batch":"%s","setup_error":"%s failed"}\n' \
+              "$GENERATION" "$BATCH" "$STAGE" > "$report"
+          fi
+
+          node .dojo-ci/src/github/cli.ts record "$report"
+
+  summary:
+    name: Summary
+    needs: [plan, test]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+
+    outputs:
+      totals: ${{ steps.summary.outputs.totals }}
+
+    steps:
+      - name: Check plan
+        if: needs.plan.result != 'success'
+        env:
+          ERROR: ${{ needs.plan.outputs.error }}
+        run: |
+          echo '## Test summary' >> "$GITHUB_STEP_SUMMARY"
+          echo "🔴 Planning failed $ERROR" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Checkout dojo-ci
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.plan.outputs.revision }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.x"
+          check-latest: true
+          package-manager-cache: false
+
+      - name: Read plan
+        env: *assignment
+        run: node src/github/cli.ts transfer "$RUNNER_TEMP/dojo-ci-summary"
+
+      - name: Collect results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node src/github/cli.ts collect "$RUNNER_TEMP/dojo-ci-summary"
+
+      - name: Publish summary
+        id: summary
+        if: ${{ !cancelled() && needs.plan.result == 'success' }}
+        env:
+          STATUS: ${{ needs.test.result }}
+        run: node src/summary.ts "$RUNNER_TEMP/dojo-ci-summary" "$STATUS"
+
+      - name: Record timing history
+        if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.history != 'off' && steps.summary.outcome == 'success' }}
+        run: node src/github/cli.ts record "$RUNNER_TEMP/dojo-ci-summary/timings.json"

@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+export PATH=/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+
+if [ ! -c /dev/null ]; then
+  mount -t devtmpfs devtmpfs /dev
+fi
+
+exec </dev/console >/dev/console 2>&1
+echo "probe: guest init"
+
+mkdir -p /dev/pts /dev/shm /dev/net
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+mount -t erofs -o ro /dev/vdb /nix/store
+mount -t ext4 -o nosuid,nodev /dev/vdc /home/hacker
+
+hostname workspace
+ip link set lo up
+echo 1024 > /proc/sys/net/ipv4/ip_unprivileged_port_start
+
+profile=$(cat /etc/probe/profile)
+PWN_WORKSPACE_UUID=$(cat /proc/sys/kernel/random/uuid)
+PWN_USER_UUID=$(cat /etc/probe/user)
+PWN_CHALLENGE_UUID=$(cat /etc/probe/challenge)
+PWN_EGRESS_CA=$(cat /etc/probe/ca.pem)
+PWN_FLAG=$(cat /etc/probe/marker)
+
+export PWN_SUDO=false
+export PWN_CHALLENGE_REF=probe/boot/fixture
+export PWN_WORKSPACE_UUID PWN_USER_UUID PWN_CHALLENGE_UUID PWN_EGRESS_CA PWN_FLAG
+
+rm /etc/probe/marker
+echo "probe: starting workspace entrypoint"
+exec "$profile/bin/workspace-entrypoint"

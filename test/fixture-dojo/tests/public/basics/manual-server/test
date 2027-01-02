@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+
+import os
+import socket
+import stat
+import sys
+
+info = os.stat("/challenge/server")
+
+if not info.st_mode & stat.S_ISUID:
+    sys.exit("/challenge/server is not setuid")
+
+if info.st_uid != 0:
+    sys.exit(f"/challenge/server is owned by uid {info.st_uid}, not root")
+
+with socket.socket() as probe:
+    probe.settimeout(2)
+
+    if probe.connect_ex(("127.0.0.1", 1338)) == 0:
+        sys.exit("something is already listening on 1338; the student should start it")
+
+print("server is runnable and nothing has started it yet")

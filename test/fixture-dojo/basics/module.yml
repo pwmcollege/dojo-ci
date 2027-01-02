@@ -1,0 +1,6 @@
+name: Basics
+challenges:
+  - id: plain-server
+  - id: shared-server
+  - id: manual-server
+  - id: direct-read

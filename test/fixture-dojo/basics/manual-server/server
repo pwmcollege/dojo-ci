@@ -1,0 +1,12 @@
+#!/usr/bin/exec-suid -- /usr/bin/python3 -I
+
+import pathlib
+import socket
+
+listener = socket.create_server(("127.0.0.1", 1338), reuse_port=True)
+flag = pathlib.Path("/flag").read_text().strip()
+
+while True:
+    connection, _ = listener.accept()
+    with connection:
+        connection.sendall(flag.encode() + b"\n")

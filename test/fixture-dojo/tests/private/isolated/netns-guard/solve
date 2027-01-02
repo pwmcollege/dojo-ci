@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+
+import socket
+import time
+
+for _ in range(100):
+    try:
+        with socket.create_connection(("10.0.13.37", 8000), timeout=5) as connection:
+            print(connection.recv(4096).decode().strip())
+            break
+    except OSError:
+        time.sleep(0.1)
+else:
+    raise SystemExit("nothing answered inside the namespace")

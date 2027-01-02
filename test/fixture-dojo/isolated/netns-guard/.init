@@ -1,0 +1,19 @@
+#!/bin/bash
+
+find -L /challenge -type f -exec chmod 0444 {} +
+
+ip netns add challenge_ns
+ip link add veth-host type veth peer name veth-ns
+ip link set veth-ns netns challenge_ns
+
+ip addr add 10.0.13.36/24 dev veth-host
+ip link set veth-host up
+
+ip netns exec challenge_ns ip addr add 10.0.13.37/24 dev veth-ns
+ip netns exec challenge_ns ip link set veth-ns up
+ip netns exec challenge_ns ip link set lo up
+
+iptables-legacy -A INPUT -p udp -d 10.0.13.36 -j REJECT
+
+chmod 544 /challenge/server
+ip netns exec challenge_ns /challenge/server &

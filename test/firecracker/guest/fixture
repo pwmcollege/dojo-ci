@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+
+test "$(id -u)" = 0
+test "$(hostname)" = workspace
+test "$PWN_SUDO" = false
+test "$PWN_CHALLENGE_REF" = probe/boot/fixture
+test -z "${PWN_FLAG+x}"
+test "$(stat -c '%u:%g:%a' /flag)" = 0:0:400
+test "$(sha256sum /flag | cut -d ' ' -f 1)" = "$(cat /etc/probe/checksum)"
+test "$(cat /run/dojo/sys/workspace/privileged)" = 0
+test -S /run/workspace/agent.sock
+
+case "$0" in
+  /challenge/.init) mode=legacy ;;
+  /run/challenge/init) mode=native ;;
+  *) exit 1 ;;
+esac
+
+{
+  echo "mode=$mode"
+  echo "kernel=$(uname -r)"
+  echo "last=$(cat /proc/sys/kernel/cap_last_cap)"
+
+  awk -F '[:[:space:]]+' '
+    /^(Uid|Gid|Cap[A-Za-z]+|Seccomp):/ { print "init_" $1 "=" $2 }
+  ' /proc/self/status
+
+  for device in kvm net/tun; do
+    if [ -c "/dev/$device" ]; then
+      echo "${device##*/}=present"
+    else
+      echo "${device##*/}=absent"
+    fi
+  done
+} >/run/probe-result
+
+chmod 644 /run/probe-result

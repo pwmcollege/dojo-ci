@@ -1,0 +1,610 @@
+{
+  "$defs": {
+    "Cache": {
+      "additionalProperties": false,
+      "properties": {
+        "archives": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "off"
+          ],
+          "title": "Archives",
+          "type": "string"
+        },
+        "dependencies": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "off"
+          ],
+          "title": "Dependencies",
+          "type": "string"
+        },
+        "history": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "off"
+          ],
+          "title": "History",
+          "type": "string"
+        }
+      },
+      "title": "Cache",
+      "type": "object"
+    },
+    "Challenge": {
+      "additionalProperties": false,
+      "properties": {
+        "attempts": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attempts"
+        },
+        "init-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Init-Timeout"
+        },
+        "test-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test-Timeout"
+        },
+        "solve-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Solve-Timeout"
+        },
+        "isolate": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Isolate"
+        },
+        "tests": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "^test(_[^/]*)?$": {
+              "$ref": "#/$defs/Script"
+            }
+          },
+          "title": "Tests",
+          "type": "object"
+        },
+        "solves": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "^solve(_[^/]*)?$": {
+              "$ref": "#/$defs/Script"
+            }
+          },
+          "title": "Solves",
+          "type": "object"
+        },
+        "variants": {
+          "anyOf": [
+            {
+              "const": "workspace"
+            },
+            {
+              "items": {
+                "pattern": "^_[^/]*$",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "title": "Variants"
+        }
+      },
+      "title": "Challenge",
+      "type": "object"
+    },
+    "Checkout": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "full"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "include": {
+          "default": [],
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Include",
+          "type": "array"
+        }
+      },
+      "title": "Checkout",
+      "type": "object"
+    },
+    "Images": {
+      "additionalProperties": false,
+      "properties": {
+        "pull-policy": {
+          "default": "missing",
+          "description": "Defaults to always when cache is off.",
+          "enum": [
+            "missing",
+            "always"
+          ],
+          "title": "Pull-Policy",
+          "type": "string"
+        },
+        "preflight": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "always",
+            "off"
+          ],
+          "title": "Preflight",
+          "type": "string"
+        }
+      },
+      "title": "Images",
+      "type": "object"
+    },
+    "Module": {
+      "additionalProperties": false,
+      "properties": {
+        "attempts": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attempts"
+        },
+        "init-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Init-Timeout"
+        },
+        "test-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test-Timeout"
+        },
+        "solve-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Solve-Timeout"
+        },
+        "isolate": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Isolate"
+        },
+        "challenges": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "\\S": {
+              "$ref": "#/$defs/Challenge"
+            }
+          },
+          "title": "Challenges",
+          "type": "object"
+        }
+      },
+      "title": "Module",
+      "type": "object"
+    },
+    "Runtime": {
+      "additionalProperties": false,
+      "properties": {
+        "engine": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "docker",
+            "cli",
+            "firecracker"
+          ],
+          "title": "Engine",
+          "type": "string"
+        },
+        "attempts": {
+          "default": 5,
+          "minimum": 1,
+          "title": "Attempts",
+          "type": "integer"
+        },
+        "init-timeout": {
+          "default": 30,
+          "minimum": 0,
+          "title": "Init-Timeout",
+          "type": "integer"
+        },
+        "test-timeout": {
+          "default": 600,
+          "minimum": 0,
+          "title": "Test-Timeout",
+          "type": "integer"
+        },
+        "solve-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Solve-Timeout"
+        },
+        "timeout-minutes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            }
+          ],
+          "default": "auto",
+          "title": "Timeout-Minutes"
+        },
+        "require-solve": {
+          "default": false,
+          "title": "Require-Solve",
+          "type": "boolean"
+        }
+      },
+      "title": "Runtime",
+      "type": "object"
+    },
+    "Scheduler": {
+      "additionalProperties": false,
+      "not": {
+        "properties": {
+          "target-jobs": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "challenges-per-job": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target-jobs",
+          "challenges-per-job"
+        ]
+      },
+      "properties": {
+        "objective": {
+          "default": "balanced",
+          "enum": [
+            "balanced",
+            "speed",
+            "economy"
+          ],
+          "title": "Objective",
+          "type": "string"
+        },
+        "max-parallel": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            }
+          ],
+          "default": 8,
+          "title": "Max-Parallel"
+        },
+        "target-jobs": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "title": "Target-Jobs"
+        },
+        "challenges-per-job": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "title": "Challenges-Per-Job"
+        },
+        "workers": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "title": "Workers"
+        },
+        "tolerance-percent": {
+          "default": 3,
+          "minimum": 0,
+          "title": "Tolerance-Percent",
+          "type": "number"
+        }
+      },
+      "title": "Scheduler",
+      "type": "object"
+    },
+    "Script": {
+      "additionalProperties": false,
+      "properties": {
+        "attempts": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attempts"
+        },
+        "init-timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Init-Timeout"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout"
+        },
+        "ready-port": {
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Ready port",
+          "type": "integer"
+        }
+      },
+      "title": "Script",
+      "type": "object"
+    },
+    "Storage": {
+      "additionalProperties": false,
+      "properties": {
+        "disk-cleanup": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "always",
+            "never"
+          ],
+          "title": "Disk-Cleanup",
+          "type": "string"
+        },
+        "disk-reserve-gib": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            }
+          ],
+          "default": "auto",
+          "title": "Disk-Reserve-Gib"
+        }
+      },
+      "title": "Storage",
+      "type": "object"
+    },
+    "Summary": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "compact",
+            "full"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "title": "Summary",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "tests-dir": {
+      "anyOf": [
+        {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      ],
+      "default": [
+        "tests",
+        ".github/tests"
+      ],
+      "title": "Tests-Dir"
+    },
+    "runtime": {
+      "$ref": "#/$defs/Runtime"
+    },
+    "scheduler": {
+      "$ref": "#/$defs/Scheduler"
+    },
+    "storage": {
+      "$ref": "#/$defs/Storage"
+    },
+    "images": {
+      "$ref": "#/$defs/Images"
+    },
+    "checkout": {
+      "$ref": "#/$defs/Checkout"
+    },
+    "cache": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Cache"
+        },
+        {
+          "enum": [
+            "auto",
+            "off"
+          ],
+          "type": "string"
+        }
+      ],
+      "title": "Cache"
+    },
+    "summary": {
+      "$ref": "#/$defs/Summary"
+    },
+    "modules": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "\\S": {
+          "$ref": "#/$defs/Module"
+        }
+      },
+      "title": "Modules",
+      "type": "object"
+    }
+  },
+  "title": "Config",
+  "type": "object"
+}

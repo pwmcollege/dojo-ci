@@ -1,0 +1,28 @@
+name: Unlock private tests
+description: Decrypt private tests and their dependencies with git-crypt
+
+inputs:
+  key:
+    description: Base64-encoded git-crypt key
+    required: true
+
+  path:
+    description: Dojo path
+    required: false
+    default: .
+
+  dojo-ci-path:
+    description: dojo-ci path
+    required: false
+    default: .dojo-ci
+
+runs:
+  using: composite
+  steps:
+    - name: Unlock
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        GIT_CRYPT_KEY: ${{ inputs.key }}
+        DOJO_CI: ${{ github.workspace }}/${{ inputs.dojo-ci-path }}
+      run: node "$DOJO_CI/src/unlock.ts"

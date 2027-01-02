@@ -1,0 +1,11 @@
+node_modules/
+*.tsbuildinfo
+npm-debug.log*
+
+results/
+dojo-ci-results/
+
+.DS_Store
+.AppleDouble
+._*
+__MACOSX/

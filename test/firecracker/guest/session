@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+test "$(id -u)" = 1000
+test "$(id -un)" = hacker
+test "$HOME" = /home/hacker
+test "$PWD" = /home/hacker
+test -x "$SHELL"
+test -w /run/workspace/user/services
+test -w "$XDG_CACHE_HOME"
+test -z "${PWN_FLAG+x}"
+test -z "${PWN_EGRESS_CA+x}"
+test ! -e "$HOME/previous-boot"
+touch "$HOME/previous-boot"
+
+cat /run/probe-result
+
+awk -F '[:[:space:]]+' '
+  /^(Uid|Gid|Cap[A-Za-z]+|Seccomp):/ { print "learner_" $1 "=" $2 }
+' /proc/self/status
+
+echo "boot=$(cat /proc/sys/kernel/random/boot_id)"
+echo "session=ok"

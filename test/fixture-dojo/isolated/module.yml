@@ -1,0 +1,4 @@
+name: Isolated
+privileged: true
+challenges:
+  - id: netns-guard
