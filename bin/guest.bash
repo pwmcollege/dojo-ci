@@ -1,5 +1,5 @@
 measure() {
-  local phase=$1 limit=$2 program=$3
+  local timer=$1 phase=$2 limit=$3 program=$4
   local -a command=("$program")
 
   if (( limit > 0 )); then
@@ -11,39 +11,7 @@ measure() {
   fi
 
   if command -v python3 >/dev/null; then
-    python3 -I -S -c '
-import subprocess
-import sys
-import time
-
-phase = sys.argv[1]
-log = None
-if phase == "init":
-    import os
-    import tempfile
-
-    # A service started by .init can outlive the Docker exec stream.
-    log = tempfile.TemporaryFile()
-
-start = time.monotonic()
-status = subprocess.call(sys.argv[2:], stdout=log, stderr=subprocess.STDOUT)
-elapsed = time.monotonic() - start
-
-if log is not None:
-    with log:
-        fd = log.fileno()
-        size = os.fstat(fd).st_size
-        offset = 0
-        while offset < size:
-            chunk = os.pread(fd, min(size - offset, 65536), offset)
-            if not chunk:
-                break
-            sys.stdout.buffer.write(chunk)
-            offset += len(chunk)
-
-print(phase, elapsed, file=sys.stderr)
-sys.exit(status)
-' "$phase" "${command[@]}"
+    python3 -I -S -c "$timer" "$phase" "$limit" "${command[@]}"
   else
     # Minimal images may only provide Bash.
     local TIMEFORMAT="$phase %R"
@@ -54,6 +22,7 @@ sys.exit(status)
 initialize() {
   set -e
   exec 3>&2 2>&1
+  local timer=$1
 
   find /challenge/ -mindepth 1 -exec chown root:root {} +
   find /challenge/ -mindepth 1 -exec chmod 4755 {} +
@@ -71,6 +40,6 @@ initialize() {
   test -s /flag
 
   if [ -x /challenge/.init ]; then
-    PATH="/run/challenge/bin:$PATH" measure init "$INIT_TIMEOUT" /challenge/.init 2>&3
+    PATH="/run/challenge/bin:$PATH" measure "$timer" init "$INIT_TIMEOUT" /challenge/.init 2>&3
   fi
 }

@@ -328,10 +328,11 @@ class RunnerTests(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                'source "$1"; measure init 0 "$2"',
+                'source "$1"; measure "$3" init 0 "$2"',
                 "bash",
                 self.bin / "guest.bash",
                 init,
+                (self.bin / "measure.py").read_text(),
             ],
             capture_output=True,
             text=True,
@@ -371,7 +372,7 @@ class RunnerTests(unittest.TestCase):
                     if [ "$MINIMAL" = yes ]; then
                         PATH="$RUN/minimal"
                     fi
-                    exec "$shell" "$2" "$3" "$4" "$5" "$SCRIPT"
+                    exec "$shell" "$2" "$3" "$4" "$5" "$6" "$SCRIPT"
                     ;;
                 exec*)
                     if [ "$3" = sh ]; then echo 0; fi

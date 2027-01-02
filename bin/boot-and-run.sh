@@ -30,6 +30,7 @@ else
 fi
 
 guest=$(<"$here/guest.bash")
+timer=$(<"$here/measure.py")
 
 failure=infrastructure
 started=false
@@ -135,8 +136,8 @@ wait_for_challenge
 failure=init
 
 docker exec -i -e INIT_TIMEOUT="$init_timeout" "$container" bash -c "$guest"'
-  initialize
-' <<<"$flag" >"${INIT_LOG:-/dev/stderr}" 2>>"$timings"
+  initialize "$1"
+' bash "$timer" <<<"$flag" >"${INIT_LOG:-/dev/stderr}" 2>>"$timings"
 
 failure=infrastructure
 
@@ -161,8 +162,8 @@ install_script() {
 
 run_as_student() {
   docker exec -u 1000 -w /home/hacker "$container" bash -c "$guest"'
-    measure script "$1" "$2"
-  ' bash "$script_timeout" "$1" 2>>"$timings"
+    measure "$1" script "$2" "$3"
+  ' bash "$timer" "$script_timeout" "$1" 2>>"$timings"
 }
 
 script_failure() {

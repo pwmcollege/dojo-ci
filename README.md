@@ -211,5 +211,6 @@ plan, including failed tests. It leaves the GitHub run unchanged.
 ```bash
 docker build --pull --platform linux/amd64 -t dojo-ci/fixture:latest test/fixture-image
 ./bin/solve.sh test/fixture-dojo --attempts 1 --require-solve
+./test/startup.sh
 TEST_TIMEOUT=15 ./test/negative-controls.sh
 ```

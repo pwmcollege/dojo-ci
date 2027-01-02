@@ -19,19 +19,24 @@ else:
 
 
 GUEST = Path(__file__).with_name("guest.bash").read_text()
+TIMER = Path(__file__).with_name("measure.py").read_text()
 INITIALIZE = (
     GUEST
     + r"""
-initialize
+initialize "$1"
 leaks=$(tr "\0" "\n" </proc/1/environ | grep -ci flag || true)
 if [ "$leaks" != 0 ]; then
-  echo "LEAK     $1  (flag in PID 1 environment)" >&3
+  echo "LEAK     $2  (flag in PID 1 environment)" >&3
   exit 3
 fi
 """
 )
-RUN_SCRIPT = GUEST + '\nmeasure script "$1" "$2"'
+RUN_SCRIPT = GUEST + '\nmeasure "$1" script "$2" "$3"'
 WORKDIR = "/home/hacker"
+
+
+def guest_command(program, *args):
+    return ["bash", "-c", program, "bash", TIMER, *args]
 
 
 def docker_host():
@@ -302,7 +307,7 @@ class Engine:
             code, log, timings = execute(
                 client,
                 container,
-                ["bash", "-c", INITIALIZE, "bash", task.key],
+                guest_command(INITIALIZE, task.key),
                 stdin=flag + b"\n",
                 environment={"INIT_TIMEOUT": str(init_timeout)},
             )
@@ -317,7 +322,7 @@ class Engine:
             code, contents, timings = execute(
                 client,
                 container,
-                ["bash", "-c", RUN_SCRIPT, "bash", str(timeout), f"/tmp/{script}"],
+                guest_command(RUN_SCRIPT, str(timeout), f"/tmp/{script}"),
                 user="1000",
                 workdir=WORKDIR,
             )

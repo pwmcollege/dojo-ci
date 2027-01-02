@@ -6,9 +6,8 @@ Use `.github/dojo-ci/config.yml` for repository settings.
 
 ## Upgrading
 
-Existing v1.4 callers and config files work with v1.5. For local runs,
-update dependencies with `python3 -m pip install --upgrade -r requirements.txt`
-to install the Docker SDK.
+For local runs, install the Docker SDK with
+`python3 -m pip install --upgrade -r requirements.txt`.
 
 ### From v1.3
 
@@ -201,10 +200,16 @@ The runner queues retries behind pending scripts when the job budget
 allows. Tight deadlines preserve the planned challenge order and keep
 each retry sequence on its worker.
 
-On images with Python, the runner captures initialization output up to
-the exit of `.init`. Services started in the background can keep running
-without delaying the next step. Failed initialization attempts include
-the exit code and startup output in the test job log.
+On images with Python, the runner captures output through the exit of
+`.init`. Failed initialization attempts include the exit code and startup
+output in the test job log.
+
+If `.init` leaves a background process running, both engines allow up to
+two seconds for a new IPv4 or IPv6 TCP listener to appear. The runner
+checks the container's socket tables without opening a connection. The
+wait counts toward initialization and respects the remaining
+`init-timeout`. Scripts still run if no listener appears. Tests that
+require application-specific readiness should check it themselves.
 
 For privileged challenges on images with firewall tools, preflight
 checks `iptables-legacy` and `ip6tables-legacy` in fresh network
