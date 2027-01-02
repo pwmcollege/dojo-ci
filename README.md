@@ -1,13 +1,14 @@
 # dojo-ci
 
-Test [pwn.college](https://pwn.college) dojos with a reusable GitHub Actions
-workflow. dojo-ci selects the challenges affected by each change, runs
-their tests in parallel, and reports the results in one check.
+dojo-ci is a reusable GitHub Actions workflow for
+[pwn.college](https://github.com/pwncollege/pwncollege) dojos. It selects
+the challenges affected by each change, runs their tests in parallel, and
+reports the results in a single check.
 
-[Setup guide](docs/consumer-setup.md) |
-[Configuration](#configuration) |
+[Workflow guide](docs/workflow.md) |
+[Configuration](docs/configuration.md) |
 [Local use](#local-use) |
-[Upgrading](docs/consumer-setup.md#upgrading)
+[Upgrading](docs/workflow.md#upgrading)
 
 ## Usage
 
@@ -35,8 +36,8 @@ jobs:
     uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
 ```
 
-For branch protection, require **solve / challenges**. The individual
-job names change with the images and tests selected for each run.
+For branch protection, use **solve / challenges** as the required check.
+Individual job names depend on the images and tests selected for each run.
 
 | Event | Selection |
 | --- | --- |
@@ -44,9 +45,9 @@ job names change with the images and tests selected for each run.
 | Push | Changes since this workflow's last successful push on the branch |
 | Manual run | All challenges unless you specify a selection |
 
-The example skips pushes to `main`. On other branches, changes from failed
-or canceled runs carry over to the next push. If there's no previous
-successful push, the workflow runs the full suite.
+This workflow excludes pushes to `main`. Changes from failed or canceled
+runs carry over to the next push. If no previous successful push is available,
+the workflow tests all challenges.
 
 ## Test discovery
 
@@ -65,16 +66,16 @@ tests/private/basics/plain-server/solve_slow
 | `test`, `test_*` | Public or private | Exit 0 without printing the flag |
 | `solve`, `solve_*` | Private | Print the flag |
 
-Start each script with a shebang. Every attempt runs in a fresh container,
-so scripts for the same challenge can run concurrently. Only failed
-scripts retry.
+Each script requires a shebang. Every attempt runs in a fresh container.
+Scripts for the same challenge can run concurrently. The runner retries
+only failed scripts.
 
 Public and private tests can share a filename. A duplicate path across
 `tests/` and `.github/tests/` fails planning.
 
 ### Encrypted tests
 
-If you use [git-crypt](docs/consumer-setup.md#private-tests), pass the
+If you use [git-crypt](docs/workflow.md#private-tests), pass the
 repository key to the workflow.
 
 ```yaml
@@ -85,21 +86,20 @@ jobs:
       git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
 
-Only jobs that need encrypted files install and run git-crypt. Plaintext
-private scripts run without a key. If the key is missing, pushes that
-require it fail and pull requests from forks skip encrypted private scripts.
+Only jobs that need encrypted files install git-crypt. Plaintext scripts
+run without a key. If a push requires an unavailable key, the check fails.
+Pull requests from forks skip encrypted private scripts without a key.
 
 ## Configuration
 
-The workflow and local CLI read `.github/dojo-ci/config.yml`. You can
-omit this file to use the defaults.
+The workflow and local CLI read `.github/dojo-ci/config.yml`. All settings
+are optional. By default, each script has up to five attempts. Each attempt
+allows 30 seconds for initialization and 10 minutes for execution.
 
-By default, each script gets up to five attempts. Each attempt allows
-30 seconds for initialization and 10 minutes for the script. Set a
-timeout to `0` to disable that timer. GitHub's job limit still applies.
-
-This configuration gives each solve 30 minutes, except `solve_slow` in
-`basics/plain-server`, which gets an hour. Specify timeouts in seconds.
+The following configuration sets a 30-minute timeout for all solves and
+a one-hour timeout for `solve_slow` in `basics/plain-server`. Script
+timeouts are in seconds. A value of `0` disables the corresponding timer.
+GitHub's job limit still applies.
 
 ```yaml
 runtime:
@@ -114,23 +114,21 @@ modules:
             timeout: 3600
 ```
 
-The planner groups tests by image and estimated runtime. A single image
-can span multiple runners, and modules that share an image can run on
-the same runner. Up to eight jobs run at once by default. Additional
-jobs wait for a slot.
+The planner groups tests by image and estimated runtime. Multiple modules
+can share a runner, and one image can span several runners. By default,
+up to eight jobs run concurrently. Additional jobs wait in the queue.
 
-`scheduler.objective` defaults to `balanced`. It picks the schedule with
-the fewest runner minutes among those within 3% of the fastest estimate.
-Use `speed` for the shortest run or `economy` to allow more time in
-exchange for fewer runner minutes.
+The default `balanced` objective minimizes runner minutes within 3% of
+the fastest estimated schedule. Use `speed` to minimize elapsed time or
+`economy` to allow a longer run in exchange for fewer runner minutes.
 
-See the [configuration reference](docs/consumer-setup.md#configuration),
-[timeouts](docs/consumer-setup.md#timeouts) and
-[runner allocation](docs/consumer-setup.md#runner-allocation).
+See the [configuration reference](docs/configuration.md) for
+[timeouts](docs/configuration.md#timeouts) and
+[runner allocation](docs/configuration.md#runner-allocation).
 
 ## Inputs
 
-Set these under `jobs.solve.with` to override selection for a single run.
+Set workflow inputs under `jobs.solve.with` to select challenges for a run.
 
 | Input | Default | Description |
 | --- | --- | --- |
@@ -148,7 +146,7 @@ jobs:
       only: basics/plain-server basics/shared-server
 ```
 
-See [manual and scheduled runs](docs/consumer-setup.md#manual-and-scheduled-runs).
+See [manual and scheduled runs](docs/workflow.md#manual-and-scheduled-runs).
 
 ## Secrets
 
@@ -160,13 +158,13 @@ See [manual and scheduled runs](docs/consumer-setup.md#manual-and-scheduled-runs
 | `ghcr-username` | GHCR username. Defaults to `github.actor` |
 | `ghcr-token` | Token with read access to the package |
 
-See [private tests](docs/consumer-setup.md#private-tests) and
-[registry access](docs/consumer-setup.md#storage-and-registries).
+See [private tests](docs/workflow.md#private-tests) and
+[registry access](docs/configuration.md#storage-and-registries).
 
 ## Job summary
 
-The **challenges** job combines the results from all runners. Failed
-scripts and missing results fail the check.
+The **challenges** job combines results from all runners. The check fails
+if a script fails or a required result is missing.
 
 | Result | Meaning |
 | --- | --- |
@@ -184,9 +182,10 @@ Expand **Tests** for individual timings, **Attempt details** for retries
 and failures, or **Runner statistics** for image pulls and disk usage.
 Rerunning failed jobs reuses successful results from the same plan.
 
-Results stay in the job logs. The workflow uploads no artifacts and creates
-no repository caches.
-See [results and reruns](docs/consumer-setup.md#results-and-reruns).
+The workflow reads results from job logs without uploading artifacts or
+creating repository caches. See [results and reruns][results].
+
+[results]: docs/workflow.md#results-and-reruns
 
 ## Outputs
 
@@ -211,7 +210,6 @@ python3 -m pip install --upgrade -r requirements.txt
 ./bin/solve.sh /path/to/dojo --plan-only --explain
 ```
 
-For validation and planning only, install `requirements-plan.txt`.
 Running tests requires Docker with `linux/amd64` support. The runner uses
 the Docker SDK for Python when available and falls back to the Docker CLI.
 Use `--engine cli` to select the CLI explicitly.
@@ -221,13 +219,14 @@ Use `--engine cli` to select the CLI explicitly.
 ./bin/solve.sh /path/to/dojo --only basics/plain-server
 ```
 
-Results go to `<dojo>/../dojo-ci-results` by default. Use `--results` to
-choose a directory or `./bin/solve.sh --help` to list all options.
+The CLI writes results to `<dojo>/../dojo-ci-results` by default. Use
+`--results` to select a directory. Run `./bin/solve.sh --help` for the
+full list of options.
 
-### Local checks
+### Development
 
 The test suite uses the installed GitHub CLI with a local HTTP server.
-It runs without a GitHub account or network access.
+The local checks require no GitHub account or external network access.
 
 ```bash
 python3 -m unittest discover -s test -v
@@ -242,7 +241,7 @@ plan, including failures. It leaves the run unchanged.
 ./test/replay.py OWNER/REPO RUN_ID
 ```
 
-### Docker fixture
+#### Docker fixture
 
 ```bash
 docker build --pull --platform linux/amd64 -t dojo-ci/fixture:latest test/fixture-image

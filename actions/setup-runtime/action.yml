@@ -78,7 +78,6 @@ runs:
     - name: Install dependencies
       shell: bash
       env:
-        PLANNING: ${{ inputs.planning }}
         DEPENDENCIES: ${{ inputs.dependencies }}
         DOJO_CI: ${{ inputs.dojo-ci-path }}
       run: |
@@ -86,12 +85,7 @@ runs:
           export PIP_NO_CACHE_DIR=1
         fi
 
-        requirements=requirements.txt
-        if [ "$PLANNING" = true ]; then
-          requirements=requirements-plan.txt
-        fi
-
-        python -m pip install --upgrade --quiet -r "$DOJO_CI/$requirements"
+        python -m pip install --upgrade --quiet -r "$DOJO_CI/requirements.txt"
 
     - name: Load legacy netfilter
       if: inputs.planning != 'true'

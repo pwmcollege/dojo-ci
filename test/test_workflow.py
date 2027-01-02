@@ -12,7 +12,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 BIN = REPO / "bin"
-BRANCH = "feature/tests+docs@v2"
+BRANCH = "feature/tests+docs@review"
 
 
 def push(number, sha, **fields):
@@ -408,35 +408,40 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("inputs.planning != 'true'", runtime[prepare]["if"])
         self.assertIn("inputs.batch != ''", runtime[prepare]["if"])
 
-    def test_planner_installs_only_planning_dependencies(self):
+    def test_shared_requirements_and_dependency_cache(self):
         action = yaml.safe_load((REPO / "actions/setup-runtime/action.yml").read_text())
         install = next(
             step
             for step in action["runs"]["steps"]
             if step.get("name") == "Install dependencies"
         )
+
+        self.assertNotIn("if", install)
+        self.assertNotIn("PLANNING", install["env"])
+
+        requirements = REPO / "requirements.txt"
+        self.assertTrue(requirements.is_file())
+
         python = self.root / "python"
-        python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        python.write_text('#!/bin/sh\nprintf "%s\\n" "${PIP_NO_CACHE_DIR:-}" "$@"\n')
         python.chmod(0o755)
 
-        for planning, expected in (
-            ("true", "requirements-plan.txt"),
-            ("false", "requirements.txt"),
-        ):
-            with self.subTest(planning=planning):
+        for cache, disabled in (("auto", ""), ("off", "1")):
+            with self.subTest(cache=cache):
                 output = subprocess.check_output(
                     ["bash", "-eu", "-c", install["run"]],
                     env={
                         "PATH": f"{self.root}:{os.environ['PATH']}",
-                        "PLANNING": planning,
-                        "DEPENDENCIES": "off",
+                        "DEPENDENCIES": cache,
                         "DOJO_CI": str(REPO),
                     },
                     text=True,
                 )
 
-                self.assertEqual(output.splitlines()[-1], str(REPO / expected))
-                self.assertTrue((REPO / expected).is_file())
+                cache_setting, *args = output.splitlines()
+                self.assertEqual(cache_setting, disabled)
+                self.assertEqual(args[:3], ["-m", "pip", "install"])
+                self.assertEqual(args[args.index("-r") + 1], str(requirements))
 
     def test_reusable_workflow_contract(self):
         self.assertEqual(list(self.workflow["on"]), ["workflow_call"])
