@@ -171,6 +171,7 @@ jobs:
 
       - name: Unlock private tests
         id: unlock
+        if: matrix.batch.needs_unlock
         uses: ./.dojo-ci/actions/unlock-solves
         with:
           path: dojo

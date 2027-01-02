@@ -16,12 +16,10 @@ def test_names(tasks):
 
 
 def write_plan(
-    directory, total, selected, plan, args, workers, config, history, images
+    directory, total, selected, plan, args, workers, config, history, images, checkout
 ):
-    from checkout import Checkout
-
     issues = plan.coverage_issues(config.runtime.require_solve)
-    if selected and args.missing_key:
+    if args.missing_key and (plan.locked or plan.bad_public):
         issues.append("Missing GIT_CRYPT_KEY")
 
     blocked = {}
@@ -52,7 +50,6 @@ def write_plan(
         explain=args.explain,
     )
 
-    checkout = Checkout(args.dojo, config)
     counts = Counter(tasks[0].image for tasks in jobs)
     shards = Counter()
     batches = {}
@@ -70,14 +67,19 @@ def write_plan(
             name += f" ({shards[image]}/{counts[image]})"
 
         keys = [task.key for task in tasks]
-        matrix.append({"id": batch, "name": name, "timeout": timeout})
+        scripts = [test.path for task in tasks for test in task.tests]
+        unlock = any(task.needs_unlock for task in tasks)
+        matrix.append(
+            {"id": batch, "name": name, "timeout": timeout, "needs_unlock": unlock}
+        )
         batches[batch] = keys
         details[batch] = {
             "image": image,
             "tests": test_names(tasks),
             "privileged": [task.key for task in tasks if task.privileged],
             "timeout": timeout,
-            "checkout": checkout.patterns(keys),
+            "needs_unlock": unlock,
+            "checkout": checkout.patterns(keys, scripts=scripts, unlock=unlock),
         }
 
         limit = f"{timeout}m" if timeout else "GitHub default"
@@ -126,6 +128,10 @@ def write_plan(
         largest = max(map(len, jobs))
         tests = sum(len(task.tests) for task in runnable)
         print(f"Largest batch {largest}  Tests {tests}  Workers {workers}")
+
+        if args.explain:
+            unlocks = sum(job["needs_unlock"] for job in matrix)
+            print(f"Unlock required {unlocks}  Skipped {len(jobs) - unlocks}")
 
     if scheduler.target_jobs and scheduler.target_jobs != len(jobs):
         print(f"Requested {scheduler.target_jobs}  Planned {len(jobs)}")
@@ -192,14 +198,10 @@ def assigned_tasks(data, batch, tasks):
 
     scheduled = []
     for task in tasks:
-        tests = {test.identifier: test for test in task.tests}
-        if list(tests) != data["scripts"][task.key]:
-            raise ValueError(f"[Job {batch}] Tests differ from plan")
-        names = expected["tests"][task.key]
-        if names != data["scripts"][task.key]:
-            task = replace(task, tests=tuple(tests[name] for name in names))
-
-        scheduled.append(task)
+        # Sparse checkouts can omit scripts assigned to a sibling job.
+        names = set(expected["tests"][task.key])
+        assigned = tuple(test for test in task.tests if test.identifier in names)
+        scheduled.append(replace(task, tests=assigned))
 
     if test_names(scheduled) != expected["tests"]:
         raise ValueError(f"[Job {batch}] Tests differ from plan")

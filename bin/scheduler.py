@@ -7,11 +7,12 @@ from math import ceil, inf
 from typing import TYPE_CHECKING
 
 if __package__:
-    from . import forecast, job_queue
+    from . import forecast, job_queue, packing
     from .budgets import OVERHEAD_MINUTES, minutes, script_seconds
 else:
     import forecast
     import job_queue
+    import packing
     from budgets import OVERHEAD_MINUTES, minutes, script_seconds
 
 if TYPE_CHECKING:
@@ -368,12 +369,23 @@ def allocate(
 
     stats = forecast.SearchStats()
     slack = forecast.tolerance(settings)
+    repack = not manual and any(task.needs_unlock for task in parts)
 
     def optimize(groups, floor):
         options = forecast.candidates(
             groups, model, settings, floor, limit, MATRIX_LIMIT, stats
         )
-        return forecast.choose(options, baseline, slack)
+
+        def alternatives(best):
+            for candidate in packing.candidates(
+                best, model, isolated, limit, floor, MATRIX_LIMIT
+            ):
+                stats.evaluated += 1
+                yield candidate
+
+        return forecast.choose(
+            options, baseline, slack, refine=alternatives if repack else None
+        )
 
     best = optimize(groups, floor)
 

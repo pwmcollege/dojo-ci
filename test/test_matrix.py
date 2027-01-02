@@ -328,9 +328,29 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("Missing private solves", summary)
         self.assertIn("⚪ No test **1**", summary)
 
-    def test_missing_unlock_key_fails_without_jobs(self):
+    def test_empty_selection_needs_no_unlock_key(self):
         self.assertEqual(self.plan(1, "--missing-key", untested=(1,)), [])
-        self.assertIn("Missing GIT_CRYPT_KEY", self.publish("skipped", expected=1))
+        self.assertNotIn("Missing GIT_CRYPT_KEY", self.publish("skipped"))
+
+    def test_plain_scripts_need_no_unlock_key(self):
+        jobs = self.plan(2, "--missing-key", checks=(1,))
+        self.assertFalse(self.data["issues"])
+        self.assertEqual([job["needs_unlock"] for job in jobs], [False, False])
+
+    def test_missing_key_reports_only_selected_encrypted_work(self):
+        path = self.dojo / "tests/private/module-1/one/solve"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"\x00GITCRYPT\x00test")
+
+        jobs = self.plan(2, "--missing-key", "--only", "module-2/one", checks=(1, 2))
+        self.assertFalse(jobs[0]["needs_unlock"])
+        self.assertFalse(self.data["issues"])
+
+        jobs = self.plan(2, "--missing-key", checks=(1, 2))
+        self.assertEqual(self.data["issues"], ["Missing GIT_CRYPT_KEY"])
+        self.assertEqual(len(jobs), 2)
+        self.assertFalse(any(job["needs_unlock"] for job in jobs))
+        self.assertEqual(self.data["scripts"]["module-1/one"], ["public/test_ready"])
 
     def test_locked_private_test_depends_on_expected_unlock(self):
         private = self.dojo / "tests/private/module-1/one/solve"
@@ -342,6 +362,7 @@ class MatrixTests(unittest.TestCase):
 
         jobs = self.plan(1, "--expect-unlock", "--require-solve", untested=(1,))
         self.assertEqual(len(jobs), 1)
+        self.assertTrue(jobs[0]["needs_unlock"])
         self.assertEqual(
             self.data["details"]["1"]["tests"], {"module-1/one": ["private/solve"]}
         )

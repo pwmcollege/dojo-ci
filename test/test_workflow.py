@@ -305,6 +305,49 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(sum(map(len, plan["batches"].values())), 257)
         self.assertFalse(plan["issues"])
 
+    def test_unlock_only_for_assigned_ciphertext(self):
+        self.fixture(2)
+        for i in range(2):
+            (self.root / f"module-{i}/one").mkdir(parents=True)
+
+        private = self.root / ".github/tests/private/module-0/one/solve"
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b"\x00GITCRYPT\x00fixture")
+        self.configure({"runtime": {"test-timeout": 3600}})
+
+        matrix = json.loads(self.generate(HAS_KEY="true")["matrix"])
+        plan = json.loads(self.plan.read_bytes())
+        self.assertEqual(len(matrix), 2)
+        self.assertEqual(sum(row["needs_unlock"] for row in matrix), 1)
+
+        for row in matrix:
+            details = plan["details"][row["id"]]
+            self.assertIs(row["needs_unlock"], details["needs_unlock"])
+            paths = details["checkout"]
+            self.assertTrue(paths)
+            self.assertEqual("/.git-crypt/" in paths, row["needs_unlock"])
+            self.assertEqual(
+                "/.github/tests/private/module-0/one/solve" in paths,
+                row["needs_unlock"],
+            )
+
+        steps = self.workflow["jobs"]["test"]["steps"]
+        unlock = next(step for step in steps if step.get("id") == "unlock")
+        self.assertEqual(unlock["if"], "matrix.batch.needs_unlock")
+
+    def test_fork_runs_public_scripts_and_skips_encrypted_private_scripts(self):
+        self.fixture(1)
+        private = self.root / "tests/private/module-0/one/test"
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b"\x00GITCRYPT\x00fixture")
+
+        output = self.generate(HAS_KEY="false", ALLOW_LOCKED="true")
+        plan = json.loads(self.plan.read_bytes())
+        self.assertFalse(json.loads(output["matrix"])[0]["needs_unlock"])
+        self.assertFalse(plan["issues"])
+        self.assertEqual(plan["locked"], ["module-0/one/private/test"])
+        self.assertEqual(plan["scripts"], {"module-0/one": ["public/test"]})
+
     def test_invalid_scheduling_options(self):
         self.fixture()
         cases = [

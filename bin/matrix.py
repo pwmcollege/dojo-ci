@@ -260,6 +260,8 @@ def summarize(directory, status, summary_mode=None):
         starts.append(data["started"])
         finishes.append(data["finished"])
         batches[batch] = data["metadata"]
+        if "needs_unlock" in plan["details"][batch]:
+            batches[batch]["needs_unlock"] = plan["details"][batch]["needs_unlock"]
 
         if image_id := batches[batch].get("image_id"):
             images[image].add(image_id)

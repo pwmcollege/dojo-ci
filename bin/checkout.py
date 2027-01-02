@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 from config import CONFIG_PATH
@@ -59,8 +60,7 @@ def pattern(path):
     return "/" + re.sub(r"([\\*?\[\]])", r"\\\1", text)
 
 
-def encrypted_patterns(root, directories):
-    # git-crypt checks out every filtered path when unlocking, even in sparse mode.
+def encrypted_paths(root):
     if not (root / ".git").exists():
         return set()
 
@@ -71,84 +71,141 @@ def encrypted_patterns(root, directories):
         cwd=root,
     )
     records = attributes.split(b"\0")
-    private = [directory / "private" for directory in directories]
-    patterns = set()
-
-    for name, value in zip(records[::3], records[2::3]):
-        if value != b"git-crypt" and not value.startswith(b"git-crypt-"):
-            continue
-
-        path = Path(os.fsdecode(name))
-        for folder in private:
-            if path.is_relative_to(folder):
-                path = folder
-                break
-
-        patterns.add(pattern(path))
-
-    return patterns
+    return {
+        Path(os.fsdecode(name))
+        for name, value in zip(records[::3], records[2::3])
+        if value == b"git-crypt" or value.startswith(b"git-crypt-")
+    }
 
 
 class Checkout:
     def __init__(self, root, config):
         self.root = root.resolve()
         self.config = config
-        self.common = self.common_patterns()
-
-    def patterns_for(self, paths):
-        patterns = set()
-
-        for path in paths:
-            relative = (self.root / path).relative_to(self.root)
-            if ".." in relative.parts:
-                raise ValueError(f"Full checkout required for {path}")
-
-            for dependency in dependencies(self.root, relative):
-                if not (self.root / dependency).exists():
-                    raise ValueError(f"Missing dependency: {dependency}")
-
-                patterns.add(pattern(dependency))
-
-        return patterns
-
-    def common_patterns(self):
-        if self.config.checkout.mode == "full":
-            return set()
-
-        patterns = {"/" + name for name in MANIFESTS}
-        patterns.update(("/.git-crypt/", ".gitattributes", pattern(CONFIG_PATH)))
-        shared = list(self.config.checkout.include)
+        self.cache = {}
+        self.full = config.checkout.mode == "full"
+        self.unknown = False
 
         try:
-            for name in (*MANIFESTS, str(CONFIG_PATH)):
-                for path in self.root.glob(name):
-                    if path.is_symlink() or path.resolve() != path:
-                        shared.append(path)
+            encrypted = encrypted_paths(self.root)
+        except (OSError, subprocess.SubprocessError):
+            self.full = True
+            self.unknown = True
+            encrypted = set()
 
-            patterns.update(encrypted_patterns(self.root, self.config.tests_dir))
-            return patterns | self.patterns_for(shared)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return set()
+        # Directory dependencies include encrypted descendants. Index them once.
+        self.filtered = encrypted.copy()
+        for path in encrypted:
+            self.filtered.update(path.parents)
 
-    def patterns(self, keys):
-        if not self.common:
+        self.unlock_paths = self.paths_for_unlock(encrypted)
+        self.common = self.shared_paths()
+
+    def paths_for_unlock(self, encrypted):
+        # git-crypt checks out every filtered path, even in sparse mode.
+        private = [directory / "private" for directory in self.config.tests_dir]
+        paths = set()
+        for path in encrypted:
+            for folder in private:
+                if path.is_relative_to(folder):
+                    path = folder
+                    break
+            paths.add(path)
+
+        return paths
+
+    def resolve(self, path):
+        relative = (self.root / path).relative_to(self.root)
+        if relative not in self.cache:
+            try:
+                paths = set(dependencies(self.root, relative))
+                if ".." in relative.parts or not all(
+                    (self.root / p).exists() for p in paths
+                ):
+                    paths = None
+            except (OSError, RuntimeError, ValueError):
+                paths = None
+
+            self.cache[relative] = paths
+
+        return self.cache[relative]
+
+    def shared_paths(self):
+        paths = set()
+        shared = list(self.config.checkout.include)
+        for name in (*MANIFESTS, str(CONFIG_PATH)):
+            for path in self.root.glob(name):
+                if path.is_symlink() or path.resolve() != path:
+                    shared.append(path)
+
+        for path in shared:
+            resolved = self.resolve(path)
+            if resolved is None:
+                self.full = True
+                if self.filtered:
+                    self.unknown = True
+            else:
+                paths.update(resolved)
+
+        return paths
+
+    def requires_unlock(self, path):
+        paths = self.resolve(path)
+        if paths is None:
+            # A manifest can declare a challenge with only external tests.
+            source = self.root / path
+            return source.exists() or source.is_symlink()
+
+        return not self.filtered.isdisjoint(paths)
+
+    def annotate(self, task):
+        if not self.filtered and not self.unknown:
+            return task
+
+        shared = self.unknown or not self.filtered.isdisjoint(self.common)
+        required = shared or self.requires_unlock(task.key)
+        tests = tuple(
+            replace(test, needs_unlock=True)
+            if required or self.requires_unlock(test.path)
+            else test
+            for test in task.tests
+        )
+        return replace(task, tests=tests)
+
+    def patterns(self, keys, *, scripts=None, unlock=True):
+        if self.full:
             return []
 
-        paths = []
-        for key in keys:
-            paths.append(Path(key))
-
+        paths = list(keys)
+        if scripts is not None:
+            paths.extend(scripts)
+        else:
             for directory in self.config.tests_dir:
                 for scope in ("public", "private"):
-                    folder = directory / scope / key
+                    for key in keys:
+                        folder = directory / scope / key
+                        if (self.root / folder).exists():
+                            paths.append(folder)
 
-                    if (self.root / folder).exists():
-                        paths.append(folder)
+        included = self.common.copy()
+        for path in paths:
+            resolved = self.resolve(path)
+            if resolved is None:
+                return []
+            included.update(resolved)
+
+        patterns = {"/" + name for name in MANIFESTS}
+        patterns.update((".gitattributes", pattern(CONFIG_PATH)))
+        if unlock:
+            patterns.add("/.git-crypt/")
+            included.update(self.unlock_paths)
 
         try:
-            return sorted(self.common | self.patterns_for(paths))
-        except (OSError, RuntimeError, ValueError):
+            patterns.update(pattern(path) for path in included)
+        except ValueError:
             return []
+
+        return sorted(patterns)
 
 
 def checkout_patterns(root, keys, config):

@@ -15,6 +15,8 @@ RUNTIME_METRICS = (
 IMAGE_METRICS = (
     "pull_seconds",
     "setup_seconds",
+    "plain_setup_seconds",
+    "unlock_setup_seconds",
     "estimate_bytes",
     *RUNTIME_METRICS,
 )
@@ -159,6 +161,21 @@ def timings(results, batches, images, previous):
             ]
             if values:
                 current[key] = statistics.median_high(values)
+
+        # setup_seconds already excludes the image pull. Keep the two paths
+        # separate so work overlapping a pull is never charged twice.
+        for unlock, field in (
+            (False, "plain_setup_seconds"),
+            (True, "unlock_setup_seconds"),
+        ):
+            values = [
+                row["setup_seconds"]
+                for row in rows
+                if row.get("needs_unlock") is unlock
+                and valid_number(row.get("setup_seconds"))
+            ]
+            if values:
+                current[field] = statistics.median_high(values)
 
     return {
         "version": VERSION,

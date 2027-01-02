@@ -13,6 +13,7 @@ from time import monotonic, time
 
 from affected import affected
 from batches import assigned_tasks, load_plan, write_plan
+from checkout import Checkout
 from config import Config, load_config
 from history import apply_measurements, read_history
 from images import ImageError, exit_snapshot, inspect_images, worker_count
@@ -467,9 +468,22 @@ def main():
 
     workers = worker_count(config.scheduler.workers)
     roots = [args.dojo / path for path in config.tests_dir]
+    checkout = Checkout(args.dojo, config) if args.plan_only else None
+    tasks = selected_tasks(specs, selected, roots, config)
+
+    if checkpoint:
+        tasks = assigned_tasks(data, batch, list(tasks))
+
     plan = Plan()
-    for task in selected_tasks(specs, selected, roots, config):
-        plan.add(task, expect_unlock=args.plan_only and args.expect_unlock)
+    for task in tasks:
+        if checkout:
+            task = checkout.annotate(task)
+
+        plan.add(
+            task,
+            expect_unlock=args.plan_only and args.expect_unlock,
+            missing_key=args.missing_key or (args.workflow and not args.expect_unlock),
+        )
 
     if args.plan_only:
         history, images = measurements(args, directory, config, plan.runnable)
@@ -483,11 +497,14 @@ def main():
             config,
             history,
             images,
+            checkout,
         )
         return 0
 
     if checkpoint:
-        plan.runnable = assigned_tasks(data, batch, plan.runnable)
+        if plan.locked or plan.bad_public:
+            raise ValueError(f"[Job {batch}] Assigned scripts are still encrypted")
+
         timings = data.get("history", {})
     else:
         timings = read_history(args.history) if config.cache.history != "off" else {}

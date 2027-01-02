@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ from affected import affected
 from checkout import Checkout, checkout_patterns
 from config import CONFIG_PATH, Config, load_config, parse_config
 from manifest import load_specs
+from plan import selected_tasks
 
 
 class SelectionTests(unittest.TestCase):
@@ -258,6 +260,39 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("/notes", patterns)
         self.assertNotIn("/b/three/file", patterns)
 
+    def test_unrelated_ciphertext_does_not_block_a_script_only_checkout(self):
+        self.write(".gitattributes", "tests/private/** filter=git-crypt\n")
+        shutil.rmtree(self.root / "a/one")
+        self.snapshot()
+
+        config = Config()
+        checkout = Checkout(self.root, config)
+        roots = [self.root / name for name in config.tests_dir]
+        task = next(selected_tasks(load_specs(self.root), ["a/one"], roots))
+        self.assertFalse(checkout.annotate(task).needs_unlock)
+
+    def test_only_dependencies_of_the_assignment_require_unlock(self):
+        self.write(".gitattributes", "shared/** filter=git-crypt\n")
+        self.write("shared/config")
+        self.write("other/config")
+        (self.root / "a/one/settings").symlink_to("../../shared/config")
+        self.snapshot()
+
+        for mode in ("auto", "full"):
+            config = parse_config(f"checkout: {{mode: {mode}}}")
+            checkout = Checkout(self.root, config)
+            roots = [self.root / name for name in config.tests_dir]
+            tasks = selected_tasks(load_specs(self.root), self.keys, roots)
+            self.assertEqual(
+                [checkout.annotate(task).needs_unlock for task in tasks],
+                [True, False, False],
+            )
+
+        config = parse_config("checkout: {include: [shared]}")
+        checkout = Checkout(self.root, config)
+        tasks = selected_tasks(load_specs(self.root), self.keys, roots)
+        self.assertTrue(all(checkout.annotate(task).needs_unlock for task in tasks))
+
     @unittest.skipUnless(shutil.which("git-crypt"), "Requires git-crypt")
     def test_git_crypt_unlock_with_sparse_checkout(self):
         temp = tempfile.TemporaryDirectory()
@@ -307,3 +342,57 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(assigned.read_text(), "sample")
         self.assertFalse((worker / "b/three/file").exists())
         self.assertFalse((worker / ".github/tests/private/a/two/test_alt").exists())
+
+        planner = workspace / "planner"
+        git("clone", "-q", self.root, planner)
+        results = workspace / "results"
+        solve = Path(__file__).resolve().parents[1] / "bin/solve.sh"
+        subprocess.run(
+            [
+                solve,
+                planner,
+                "--only",
+                "a/one",
+                "--plan-only",
+                "--expect-unlock",
+                "--workers",
+                "1",
+                "--timeout",
+                "3600",
+                "--results",
+                results,
+            ],
+            check=True,
+            env=env,
+            capture_output=True,
+        )
+
+        data = json.loads((results / "plan.json").read_bytes())
+        self.assertEqual(len(data["batches"]), 3)
+        for batch, details in data["details"].items():
+            runner = workspace / f"worker-{batch}"
+            git("clone", "-q", "--no-checkout", self.root, runner)
+            git("config", "core.sparseCheckout", "true", cwd=runner)
+            patterns = details["checkout"]
+            (runner / ".git/info/sparse-checkout").write_text(
+                "\n".join(patterns) + "\n"
+            )
+            git("checkout", "--force", cwd=runner)
+
+            script = details["tests"]["a/one"][0]
+            encrypted = script == "private/solve_alt"
+            self.assertIs(details["needs_unlock"], encrypted)
+            self.assertEqual(
+                (runner / "tests/private/b/three/solve").exists(), encrypted
+            )
+            if encrypted:
+                git("crypt", "unlock", key, cwd=runner)
+                self.assertEqual(
+                    (runner / "tests/private/a/one/solve_alt").read_text(), "sample"
+                )
+            else:
+                self.assertFalse((runner / "tests/private/a/one/solve_alt").exists())
+
+            roots = [runner / path for path in Config().tests_dir]
+            tasks = selected_tasks(load_specs(runner), ["a/one"], roots)
+            self.assertIn(script, [test.identifier for test in next(tasks).tests])

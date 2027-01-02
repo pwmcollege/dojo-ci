@@ -34,12 +34,16 @@ class Forecast:
 
         self.workers = workers
         self.budgets = budgets
+        self.config = config
+        self.history = history
+        self.images = images
         self.timeout = config.runtime.timeout_minutes
         self.scripts = {}
         self.limits = {}
         self.capacity = {}
         self.duration = {}
         self.startup = {}
+        self.unlock_seconds = {}
         self.download = {}
 
         # Only images with sibling scripts need a second, per-script forecast.
@@ -74,13 +78,30 @@ class Forecast:
             size = measured(size, measured(info.get("estimate_bytes"), None))
 
             # Use the observed pull rate for cold images until this image has timings.
-            setup = measured(info.get("setup_seconds"), 30)
+            setup = measured(
+                info.get("plain_setup_seconds"), measured(info.get("setup_seconds"), 30)
+            )
+            with_unlock = measured(info.get("unlock_setup_seconds"), setup)
+            self.unlock_seconds[task.image] = max(0, with_unlock - setup)
             pull = measured(info.get("pull_seconds"), None)
             if pull is None:
                 pull = 23 * size / GIB if size is not None else 38
 
             self.startup[task.image] = setup + pull
             self.download[task.image] = size or 0
+
+    def with_budgets(self, budgets):
+        return Forecast(
+            self.workers, budgets, self.history, self.images, config=self.config
+        )
+
+    def startup_time(self, tasks):
+        image = tasks[0].image
+        extra = self.unlock_seconds[image]
+        if extra and any(task.needs_unlock for task in tasks):
+            return self.startup[image] + extra
+
+        return self.startup[image]
 
     def can_share(self, tasks, budget):
         if not budget or not self.timeout:
@@ -117,7 +138,9 @@ class Forecast:
                 [self.duration[t] for t in tasks], self.capacity[image]
             )
 
-        return Job(tasks, self.startup[image] + execution, self.download[image], budget)
+        return Job(
+            tasks, self.startup_time(tasks) + execution, self.download[image], budget
+        )
 
 
 class Group:
@@ -209,7 +232,8 @@ class Group:
             else:
                 elapsed = completion(self.seconds[index::count], self.capacity)
 
-            jobs.append(Job(tasks, self.startup + elapsed, self.download, budget))
+            startup = self.forecast.startup_time(tasks)
+            jobs.append(Job(tasks, startup + elapsed, self.download, budget))
 
         return jobs
 
@@ -269,7 +293,8 @@ class Group:
             if self.can_share(tasks, budget):
                 seconds = self.forecast.script_time(tasks)
 
-            jobs.append(Job(tasks, self.startup + seconds, self.download, budget))
+            startup = self.forecast.startup_time(tasks)
+            jobs.append(Job(tasks, startup + seconds, self.download, budget))
 
         return jobs
 
@@ -570,7 +595,7 @@ def candidates(groups, forecast, settings, floor, limit, matrix_limit, stats=Non
     )
 
 
-def choose(options, classic, tolerance_percent):
+def choose(options, classic, tolerance_percent, *, refine=None):
     """Keep only schedules that improve elapsed time or cost as the bound tightens."""
     bound = classic.elapsed if classic else inf
     frontier = []
@@ -597,4 +622,22 @@ def choose(options, classic, tolerance_percent):
         ]
         frontier.append(option)
 
-    return min(frontier, key=Candidate.cost, default=None)
+    best = min(frontier, key=Candidate.cost, default=None)
+    if refine is None:
+        return best
+
+    # Retain the original time bound when comparing repacked schedules.
+    for option in refine(best):
+        if option.elapsed <= bound:
+            bound = min(bound, option.elapsed * (1 + tolerance_percent / 100))
+            frontier.append(option)
+
+    def rank(option):
+        unlocks = sum(
+            any(task.needs_unlock for task in job.tasks) for job in option.jobs
+        )
+        return (*option.cost(), unlocks)
+
+    return min(
+        (item for item in frontier if item.elapsed <= bound), key=rank, default=None
+    )

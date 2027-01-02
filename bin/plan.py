@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 
 
@@ -15,6 +16,7 @@ class Test:
     attempts: int | None = None
     timeout: int | None = None
     init_timeout: int | None = None
+    needs_unlock: bool = False
 
     @property
     def scope(self):
@@ -59,6 +61,10 @@ class Task:
 
     def __hash__(self):
         return self._hash
+
+    @cached_property
+    def needs_unlock(self):
+        return any(test.needs_unlock for test in self.tests)
 
     def arguments(self, test):
         module, challenge = self.key.split("/", 1)
@@ -146,23 +152,29 @@ class Plan:
     missing: list[str] = field(default_factory=list)
     bad_public: list[str] = field(default_factory=list)
 
-    def add(self, task, *, expect_unlock=False):
+    def add(self, task, *, expect_unlock=False, missing_key=False):
         ready = []
 
         for test in task.tests:
-            if test.locked and not (test.private and expect_unlock):
+            locked = test.locked
+            unavailable = locked and not (test.private and expect_unlock)
+            if unavailable or (test.needs_unlock and missing_key):
                 target = self.locked if test.private else self.bad_public
                 target.append(f"{task.key}/{test.identifier}")
-            else:
-                ready.append(test)
+                continue
+
+            if locked and not test.needs_unlock:
+                test = replace(test, needs_unlock=True)
+
+            ready.append(test)
 
         if not any(test.is_solve for test in ready):
             self.missing.append(task.key)
 
         if ready:
-            if len(ready) != len(task.tests):
-                task = replace(task, tests=tuple(ready))
-
+            tests = tuple(ready)
+            if tests != task.tests:
+                task = replace(task, tests=tests)
             self.runnable.append(task)
         else:
             self.untested.append(task.key)

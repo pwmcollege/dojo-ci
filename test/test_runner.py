@@ -548,6 +548,26 @@ class RunnerTests(unittest.TestCase):
                 output = self.run_suite("--batch", path, "1", expected=1)
                 self.assertIn(message, output)
 
+    def test_worker_checks_only_assigned_scripts_in_sparse_and_full_checkouts(self):
+        sibling = self.dojo / "tests/private/demo/one/solve"
+        sibling.parent.mkdir(parents=True)
+        sibling.write_bytes(b"\x00GITCRYPT\x00fixture")
+        self.run_suite("--plan-only", "--expect-unlock", "--timeout", "3600")
+        path = self.results / "plan.json"
+        details = json.loads(path.read_bytes())["details"]
+        public = next(key for key, info in details.items() if not info["needs_unlock"])
+        locked = next(key for key, info in details.items() if info["needs_unlock"])
+        self.script("boot-and-run.sh", 'echo checked > "$VERDICT_FILE"')
+
+        self.run_suite("--batch", path, public)
+        failure = self.run_suite("--batch", path, locked, expected=1)
+        self.assertIn("Assigned scripts are still encrypted", failure)
+
+        sibling.unlink()
+        self.run_suite("--batch", path, public)
+        failure = self.run_suite("--batch", path, locked, expected=1)
+        self.assertIn("Tests differ from plan", failure)
+
     def test_worker_persists_each_completed_challenge(self):
         public = self.dojo / "tests/public/demo/two/test"
         public.parent.mkdir(parents=True)

@@ -30,6 +30,20 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(read_history(None))
         self.assertFalse(read_history(self.path))
 
+    def test_setup_history_separates_jobs_that_unlock(self):
+        batches = {
+            "1": {"image": "img", "needs_unlock": False, "setup_seconds": 3},
+            "2": {"image": "img", "needs_unlock": True, "setup_seconds": 12},
+            "3": {"image": "img", "setup_seconds": 30},
+        }
+        data = timings([], batches, {}, self.previous)
+        row = data["images"]["img"]
+        self.assertEqual(row["plain_setup_seconds"], 3)
+        self.assertEqual(row["unlock_setup_seconds"], 12)
+
+        later = timings([], {"1": batches["1"]}, {}, data)
+        self.assertEqual(later["images"]["img"]["unlock_setup_seconds"], 12)
+
         for invalid in (
             "{",
             "null",

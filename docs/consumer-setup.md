@@ -88,8 +88,17 @@ from the dojo repository with the GitHub CLI authenticated.
 git-crypt export-key - | base64 | tr -d '\n' | gh secret set GIT_CRYPT_KEY
 ```
 
-Pass this secret as `git-crypt-key` in the caller. Fork pull requests
-without a key skip locked private scripts. Public scripts can still run.
+Add this block under `jobs.solve` in the caller.
+
+```yaml
+secrets:
+  git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+```
+
+Only jobs assigned encrypted scripts or dependencies install and run
+git-crypt. Plaintext private tests and solves run without a key.
+On pushes, a missing key fails the combined check if selected work
+requires it. Fork pull requests without a key skip locked private scripts.
 With `runtime.require-solve: true`, a selected challenge without a runnable
 solve fails coverage, even when every check passes.
 
@@ -291,6 +300,12 @@ kind of test in the module, then across modules. Each median needs three
 samples. The fallback is the overall median or 12 seconds without enough
 samples.
 
+When a suite uses git-crypt, the planner also compares schedules that
+group encrypted scripts together. Public checks can fill unused slots
+in those jobs. The planner tracks setup times separately for jobs that
+unlock files and jobs that skip that step. Script durations determine
+launch order regardless of visibility.
+
 | Key under `scheduler` | Default | Behavior |
 | --- | --- | --- |
 | `mode` | `auto` | Compare allocations or use `classic` for script counts |
@@ -355,11 +370,12 @@ dispatch.
 ### Checkout
 
 The planning job reads the complete repository. By default, test runners
-check out assigned challenge directories, their tests, manifests, git-crypt
-metadata and referenced symlink targets. To support git-crypt unlock,
-the checkout includes every encrypted path and the private test roots
-that contain encrypted files. Use `checkout.include` for shared paths
-accessed indirectly.
+check out assigned challenge directories, assigned scripts, manifests
+and referenced symlink targets. Jobs that unlock files also check out
+git-crypt metadata and all paths managed by git-crypt, including private
+test roots that contain encrypted files. Use `checkout.include` for
+shared files accessed indirectly. An encrypted include requires an
+unlock in every test job.
 
 ```yaml
 checkout:

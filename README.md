@@ -10,9 +10,7 @@ by image and estimated runtime, and publishes one summary.
 
 ## Usage
 
-[Set up git-crypt](docs/consumer-setup.md#private-tests) and add the
-`GIT_CRYPT_KEY` repository secret. Create `.github/workflows/solve.yml`
-in the dojo repository.
+Create `.github/workflows/solve.yml` in the dojo repository.
 
 ```yaml
 name: solve
@@ -36,9 +34,11 @@ concurrency:
 jobs:
   solve:
     uses: pwmcollege/dojo-ci/.github/workflows/solve.yml@v1
-    secrets:
-      git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 ```
+
+For encrypted files, [set up git-crypt](docs/consumer-setup.md#private-tests)
+and pass `secrets.GIT_CRYPT_KEY` as `jobs.solve.secrets.git-crypt-key`.
+Only jobs that need encrypted files run the unlock step.
 
 Use **solve / challenges** as the required status check. Matrix job names
 vary with the selected images and workload.
@@ -127,8 +127,8 @@ and `base-ref`. See [manual and scheduled runs](docs/consumer-setup.md#manual-an
 | `ghcr-username` | GHCR username. Defaults to `github.actor` |
 | `ghcr-token` | Token with read access to the package |
 
-Runs with selected challenges require `git-crypt-key`. Fork pull requests
-without a key skip encrypted tests. See
+The key is optional for plaintext tests, including private scripts.
+Fork pull requests without a key skip encrypted private tests. See
 [private tests](docs/consumer-setup.md#private-tests) and
 [registry access](docs/consumer-setup.md#storage-and-registries).
 
